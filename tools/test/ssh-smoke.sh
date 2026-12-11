@@ -3,12 +3,19 @@ set -eu
 
 run_dir=$(mktemp -d)
 pid=
+compositor=
+wayland_runtime=
 cleanup() {
+    if [ -n "$compositor" ]; then
+        kill "$compositor" 2>/dev/null || true
+        wait "$compositor" 2>/dev/null || true
+    fi
     if [ -n "$pid" ]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     fi
     rm -rf -- "$run_dir"
+    if [ -n "$wayland_runtime" ]; then rm -rf -- "$wayland_runtime"; fi
 }
 trap cleanup EXIT
 
@@ -28,9 +35,10 @@ ListenAddress 127.0.0.1
 Port 2222
 HostKey $run_dir/host
 UsePAM no
-PasswordAuthentication no
+PasswordAuthentication yes
 KbdInteractiveAuthentication no
 PermitRootLogin no
+Subsystem sftp internal-sftp
 PidFile $run_dir/sshd.pid
 EOF
 /usr/sbin/sshd -t -f "$run_dir/sshd_config"
@@ -70,3 +78,177 @@ test "$(ssh -T -G -F "$run_dir/config" deploy@fixture | awk '$1 == "identityfile
 sed '/    User operator/d' "$run_dir/config" > "$run_dir/no-default"
 test "$(ssh -T -G -F "$run_dir/no-default" fixture | awk '$1 == "user" {print $2}')" = "$(id -un)"
 printf 'OpenSSH fixture: verified host key; default operator and explicit deploy used distinct keys\n'
+
+if [ "$#" -gt 0 ]; then
+    msh=$1
+    export MSH_SSH_DIR="$run_dir/client"
+    mkdir "$MSH_SSH_DIR"
+    cp "$run_dir/known_hosts" "$MSH_SSH_DIR/known_hosts"
+    printf 'Host *\n    IdentityFile "%s/operator"\n    UserKnownHostsFile "%s/known_hosts"\n    StrictHostKeyChecking yes\n' \
+        "$run_dir" "$MSH_SSH_DIR" > "$MSH_SSH_DIR/config"
+    "$msh" h add lab 127.0.0.1 operator 2222 --no-passphrase
+    "$msh" k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
+    "$msh" h test lab --key bootstrap
+    if "$msh" h test lab --key lab 2>"$run_dir/negative.log"; then
+        echo 'A different authorized key incorrectly passed the strict key test' >&2
+        exit 1
+    fi
+    "$msh" k install lab
+    "$msh" k install lab
+    "$msh" h test lab --key lab
+    installed=$("$msh" k pub lab)
+    test "$("$msh" u keys lab | grep -Fx "$installed" | wc -l)" -eq 1
+    "$msh" config enable
+    "$msh" config disable
+    "$msh" h test lab --key lab
+    "$msh" k install lab
+    "$msh" k revoke lab --yes
+    "$msh" k revoke lab --yes
+    if "$msh" h test lab --key lab 2>"$run_dir/revoked.log"; then
+        echo 'A revoked key incorrectly passed the strict key test' >&2
+        exit 1
+    fi
+    "$msh" h test lab --key bootstrap
+    old_host_key=$(ssh-keygen -lf "$run_dir/host.pub" | awk '{print $2}')
+    test "$("$msh" h show lab | grep -Fc "$old_host_key")" -eq 1
+    cp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-original"
+    if "$msh" h trust lab --fingerprint SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --yes 2>"$run_dir/fingerprint.log"; then
+        echo 'An incorrect server fingerprint was accepted' >&2
+        exit 1
+    fi
+    cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-original"
+    "$msh" h trust lab --fingerprint "$old_host_key" --yes
+    "$msh" h test lab --key bootstrap
+    printf 'msh remote checks: install, repeat, revoke, strict identity and host fingerprint passed\n'
+    "$msh" h add password 127.0.0.1 deploy 2222 --no-passphrase
+    export MSH_TEST_BIN="$msh"
+    (sleep 1; printf '%s\n' 'fixture-password') |
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" k install password' /dev/null > "$run_dir/password.log" 2>&1 ||
+        { cat "$run_dir/password.log" >&2; exit 1; }
+    "$msh" h test password --key password
+    printf 'msh remote checks: first registration authenticated using the account password\n'
+fi
+
+if [ "$#" -gt 1 ]; then
+    package=$2
+    export MSH_TEST_BIN="$msh"
+    export MSH_TEST_PACKAGE="$package"
+    "$msh" u add lab deploy
+    "$msh" u bind lab deploy password
+    "$msh" config enable
+    test "$(ssh -G -T -F "$MSH_SSH_DIR/config" lab | awk '$1 == "user" {print $2}')" = "$(id -un)"
+    for action in connect 'k install'; do
+        if "$msh" --non-interactive $action lab </dev/null > "$run_dir/ambiguous.log" 2>&1; then
+            echo 'An ambiguous account unexpectedly succeeded without interaction' >&2
+            exit 1
+        fi
+        grep -Fq 'missing required argument: user' "$run_dir/ambiguous.log"
+    done
+    if (sleep 1; printf '\033') |
+        timeout 10 script -qefc 'exec "$MSH_TEST_BIN" connect lab' /dev/null > "$run_dir/cancel.log" 2>&1; then
+        echo 'Cancelling user selection unexpectedly succeeded' >&2
+        exit 1
+    fi
+    grep -Fq 'cancelled' "$run_dir/cancel.log"
+    "$msh" config disable
+    (sleep 1; printf '\n') |
+        timeout 10 script -qefc 'exec "$MSH_TEST_BIN" k install lab' /dev/null > "$run_dir/choose-key.log" 2>&1 ||
+        { cat "$run_dir/choose-key.log" >&2; exit 1; }
+    "$msh" h test lab deploy --key lab
+    (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf 'test "$(id -un)" = deploy; exit $?\n') |
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/choose-connect.log" 2>&1 ||
+        { cat "$run_dir/choose-connect.log" >&2; exit 1; }
+    "$msh" h remote remove lab deploy --yes
+    "$msh" u default lab operator
+    "$msh" config enable
+    test "$(ssh -T -F "$MSH_SSH_DIR/config" lab id -un)" = operator
+    test "$(ssh -T -F "$MSH_SSH_DIR/config" deploy@lab id -un)" = deploy
+    "$msh" config disable
+    printf 'Account menu, cancellation and OpenSSH default and explicit logins passed\n'
+
+    cp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
+    test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    if "$msh" connect lab </dev/null >"$run_dir/no-tty.log" 2>&1; then
+        echo 'A noninteractive connect unexpectedly succeeded' >&2
+        exit 1
+    fi
+    grep -Fq 'requires an interactive terminal' "$run_dir/no-tty.log"
+    if (sleep 1; printf 'n\n') |
+        timeout 10 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/refused.log" 2>&1; then
+        echo 'Declining msh-remote unexpectedly opened a session' >&2
+        exit 1
+    fi
+    grep -Fq 'For ordinary SSH' "$run_dir/refused.log"
+    test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    (sleep 1; printf 'y\n'; sleep 1; printf 'exit 0\n') |
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/first-connect.log" 2>&1 ||
+        { cat "$run_dir/first-connect.log" >&2; exit 1; }
+    "$msh" h remote update lab --remote-package "$package"
+    "$msh" h remote status lab | grep -q '^msh-remote/'
+    cmp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
+
+    xvfb-run -a sh /msh-test/clipboard-smoke.sh
+
+    wayland_runtime=$(mktemp -d)
+    chown operator:users "$wayland_runtime"
+    runuser -u operator -- env XDG_RUNTIME_DIR="$wayland_runtime" WLR_BACKENDS=headless \
+        WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway --config /dev/null > "$run_dir/sway.log" 2>&1 &
+    compositor=$!
+    socket=
+    for attempt in 1 2 3 4 5; do
+        for candidate in "$wayland_runtime"/wayland-*; do
+            if [ -S "$candidate" ]; then socket=$candidate; break; fi
+        done
+        [ -z "$socket" ] || break
+        sleep 1
+    done
+    if [ -z "$socket" ]; then
+        cat "$run_dir/sway.log" >&2
+        exit 1
+    fi
+    XDG_RUNTIME_DIR="$wayland_runtime" WAYLAND_DISPLAY="$socket" sh /msh-test/clipboard-smoke.sh
+    sh /msh-test/disconnect-smoke.sh
+
+    "$msh" h remote remove lab --yes
+    "$msh" h remote remove lab --yes
+    test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    cmp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
+    printf 'msh-remote lifecycle verified without touching authorized_keys\n'
+fi
+
+if [ "$#" -gt 0 ]; then
+    "$msh" config enable
+    printf 'msh file fixture\n' > "$run_dir/source"
+    scp -B -F "$MSH_SSH_DIR/config" "$run_dir/source" operator@lab:msh-scp-check
+    printf 'get msh-scp-check %s/sftp-destination\n' "$run_dir" |
+        sftp -q -b - -F "$MSH_SSH_DIR/config" operator@lab >/dev/null
+    cmp "$run_dir/source" "$run_dir/sftp-destination"
+    if command -v git >/dev/null; then
+        runuser -u operator -- git init -q --bare /home/operator/msh-git-check.git
+        GIT_SSH_COMMAND="ssh -F $MSH_SSH_DIR/config" git ls-remote operator@lab:msh-git-check.git
+    fi
+    "$msh" config disable
+    kill "$pid"
+    wait "$pid" || true
+    pid=
+    ssh-keygen -q -t ed25519 -N '' -f "$run_dir/replacement-host"
+    sed "s@^HostKey .*@HostKey $run_dir/replacement-host@" "$run_dir/sshd_config" > "$run_dir/replacement-config"
+    /usr/sbin/sshd -D -e -f "$run_dir/replacement-config" > "$run_dir/sshd.log" 2>&1 &
+    pid=$!
+    for attempt in 1 2 3 4 5; do
+        if ssh-keyscan -T 2 -p 2222 127.0.0.1 2>/dev/null | grep -q ssh-ed25519; then break; fi
+        sleep 1
+    done
+    if "$msh" h test lab --key bootstrap >"$run_dir/changed.log" 2>&1; then
+        echo 'A changed host key was accepted' >&2
+        exit 1
+    fi
+    grep -Fq 'REMOTE HOST IDENTIFICATION HAS CHANGED' "$run_dir/changed.log"
+    replacement=$(ssh-keygen -lf "$run_dir/replacement-host.pub" | awk '{print $2}')
+    "$msh" h trust lab --fingerprint "$replacement" --yes
+    "$msh" h test lab --key bootstrap
+    printf 'Native OpenSSH scp/sftp and verified server key rotation passed\n'
+fi

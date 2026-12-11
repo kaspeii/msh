@@ -21,3 +21,17 @@ RUN cargo fetch --locked \
     && cargo build --offline --locked --target x86_64-pc-windows-gnu \
     && cargo fmt --check \
     && cargo clippy --offline --locked --all-targets -- -D warnings
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl fish sway wl-clipboard xauth xclip xvfb \
+    && curl --fail --silent --show-error --location \
+        https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb \
+        --output /tmp/packages-microsoft-prod.deb \
+    && dpkg -i /tmp/packages-microsoft-prod.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends powershell \
+    && rm -rf /var/lib/apt/lists/* /tmp/packages-microsoft-prod.deb
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*

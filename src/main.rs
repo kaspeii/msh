@@ -1,5 +1,11 @@
 mod cli;
+mod completion;
+mod integration;
+mod keys;
 mod model;
+mod remote;
+mod session;
+mod ssh;
 mod store;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

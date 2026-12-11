@@ -7,9 +7,26 @@ services:
     init: true
     network_mode: none
     volumes:
+      - cargo-target:/opt/msh-preflight/target
       - ./tools/test:/msh-test:ro
       - ./Cargo.toml:/msh-project/Cargo.toml:ro
       - ./Cargo.lock:/msh-project/Cargo.lock:ro
+      - ./README.md:/msh-project/README.md:ro
       - ./src:/msh-project/src:ro
       - ./tests:/msh-project/tests:ro
+      - ./dist:/msh-dist
     command: ["/opt/msh-preflight/target/debug/msh-preflight"]
+
+  native-ssh:
+    profiles: [native]
+    image: msh-test-toolchain:local
+    platform: linux/amd64
+    init: true
+    command: ["sh", "/msh-test/native-ssh.sh"]
+    ports:
+      - "127.0.0.1:32222:2222"
+    volumes:
+      - ./tools/test:/msh-test:ro
+
+volumes:
+  cargo-target:

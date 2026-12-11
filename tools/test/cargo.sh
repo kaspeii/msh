@@ -17,6 +17,8 @@ case "${1:-check}" in
         cargo clippy --offline --locked --all-targets -- -D warnings
         cargo test --offline --locked --all-targets
         cargo build --offline --locked --release
+        sh /msh-test/completion-smoke.sh "$CARGO_TARGET_DIR/release/msh"
+        sh /msh-test/ssh-smoke.sh "$CARGO_TARGET_DIR/release/msh" "$CARGO_TARGET_DIR/release/msh-remote"
         ;;
     *)
         printf 'Usage: %s [lock|check]\n' "$0" >&2

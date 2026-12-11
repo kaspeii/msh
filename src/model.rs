@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, keys::KeyKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -11,6 +11,8 @@ pub(crate) struct State {
     pub(crate) format_version: u32,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, Host>,
+    #[serde(default)]
+    pub(crate) keys: BTreeMap<String, KeyKind>,
 }
 
 impl Default for State {
@@ -18,6 +20,7 @@ impl Default for State {
         Self {
             format_version: STATE_VERSION,
             hosts: BTreeMap::new(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -32,6 +35,14 @@ impl State {
                 return Err(format!("non-canonical host name '{name}'").into());
             }
             host.validate()?;
+            for binding in host.bindings.values().flatten() {
+                self.require_key(binding)?;
+            }
+        }
+        for name in self.keys.keys() {
+            if entity_name(name)? != *name {
+                return Err(format!("non-canonical key name '{name}'").into());
+            }
         }
         Ok(())
     }
@@ -47,6 +58,25 @@ impl State {
             .get_mut(name)
             .ok_or_else(|| format!("unknown host '{name}'").into())
     }
+
+    pub(crate) fn require_key(&self, name: &str) -> Result<KeyKind> {
+        self.keys
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown key '{name}'").into())
+    }
+
+    pub(crate) fn bound_accounts(&self, name: &str) -> Vec<String> {
+        let mut result = Vec::new();
+        for (host_name, host) in &self.hosts {
+            for (user, keys) in &host.bindings {
+                if keys.contains(name) {
+                    result.push(format!("{host_name}/{user}"));
+                }
+            }
+        }
+        result
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,6 +88,8 @@ pub(crate) struct Host {
     pub(crate) default_user: Option<String>,
     #[serde(default)]
     pub(crate) users: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) bindings: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +105,7 @@ impl Host {
             port,
             default_user: None,
             users: user.into_iter().collect(),
+            bindings: BTreeMap::new(),
         }
     }
 
@@ -84,6 +117,9 @@ impl Host {
             login(user)?;
         }
         if let Some(user) = &self.default_user {
+            self.require_user(user)?;
+        }
+        for user in self.bindings.keys() {
             self.require_user(user)?;
         }
         Ok(())
@@ -120,6 +156,7 @@ impl Host {
     pub(crate) fn remove_user(&mut self, user: &str) -> Result<()> {
         self.require_user(user)?;
         self.users.remove(user);
+        self.bindings.remove(user);
         if self.default_user.as_deref() == Some(user) {
             self.default_user = None;
         }
@@ -131,6 +168,26 @@ impl Host {
             self.require_user(user)?;
         }
         self.default_user = user;
+        Ok(())
+    }
+
+    pub(crate) fn bind(&mut self, user: &str, key: String) -> Result<()> {
+        self.require_user(user)?;
+        self.bindings
+            .entry(user.to_owned())
+            .or_default()
+            .insert(key);
+        Ok(())
+    }
+
+    pub(crate) fn unbind(&mut self, user: &str, key: &str) -> Result<()> {
+        self.require_user(user)?;
+        if let Some(keys) = self.bindings.get_mut(user) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.bindings.remove(user);
+            }
+        }
         Ok(())
     }
 }
