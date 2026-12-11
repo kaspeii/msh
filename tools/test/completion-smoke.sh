@@ -12,8 +12,14 @@ export PATH="$work/bin:$PATH"
 msh h add production example.test root --no-key
 msh u add production deploy
 msh k add work --no-passphrase
-test "$(msh __complete -- key pub '')" = work
+msh k add spare --no-passphrase
+msh u bind production root work
+test "$(msh __complete -- key pub wo)" = work
 test "$(msh __complete -- connect production de)" = deploy
+test "$(msh __complete -- connect root@pro)" = root@production
+test "$(msh __complete -- u unbind production root '')" = work
+test "$(msh __complete -- h test --key=wo)" = --key=work
+for alias in h k u; do msh __complete -- '' | grep -Fxq "$alias"; done
 msh completion bash > "$work/bash"
 msh completion fish > "$work/fish"
 msh completion powershell > "$work/completion.ps1"
@@ -25,6 +31,14 @@ bash -c '
     COMP_CWORD=3
     _msh_complete
     test "${COMPREPLY[*]}" = deploy
+    COMP_WORDS=(msh connect root @ pro)
+    COMP_CWORD=4
+    _msh_complete
+    test "${COMPREPLY[*]}" = production
+    COMP_WORDS=(msh connect root @)
+    COMP_CWORD=3
+    _msh_complete
+    test "${COMPREPLY[*]}" = production
 '
 fish -c '
     source "$MSH_COMPLETION_DIR/fish"

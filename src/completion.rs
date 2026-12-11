@@ -14,7 +14,21 @@ pub(crate) fn script(shell: Shell) -> &'static str {
         Shell::Bash => {
             r#"_msh_complete() {
     local -a words=("${COMP_WORDS[@]:1:COMP_CWORD}")
+    local replace_prefix=''
+    local last=$((${#words[@]} - 1))
+    if (( last >= 2 )) && [[ ${words[last-1]} == '@' ]]; then
+        replace_prefix="${words[last-2]}@"
+        words[last-2]="${replace_prefix}${words[last]}"
+        unset 'words[last-1]' 'words[last]'
+    elif (( last >= 1 )) && [[ ${words[last]} == '@' ]]; then
+        replace_prefix="${words[last-1]}@"
+        words[last-1]="$replace_prefix"
+        unset 'words[last]'
+    fi
     mapfile -t COMPREPLY < <(command msh __complete -- "${words[@]}")
+    if [[ -n $replace_prefix ]]; then
+        COMPREPLY=("${COMPREPLY[@]#"$replace_prefix"}")
+    fi
 }
 complete -F _msh_complete msh
 "#
@@ -51,22 +65,25 @@ pub(crate) fn complete(command: Command, state: &State, mut words: Vec<String>) 
     let mut node = &command;
     let mut path = Vec::new();
     let mut positional = Vec::new();
-    let mut option_value = false;
+    let mut option_value = None;
     for word in &words {
-        if option_value {
-            option_value = false;
+        if option_value.take().is_some() {
             continue;
         }
-        if word.starts_with('-') {
-            option_value = !word.contains('=')
-                && [
-                    "--port",
-                    "--hostname",
-                    "--fingerprint",
-                    "--key",
-                    "--remote-package",
-                ]
-                .contains(&word.as_str());
+        if let Some(long) = word.strip_prefix("--") {
+            let context = if path.is_empty() && !positional.is_empty() {
+                command.find_subcommand("connect").unwrap_or(node)
+            } else {
+                node
+            };
+            if !long.contains('=')
+                && context
+                    .get_arguments()
+                    .chain(command.get_arguments())
+                    .any(|arg| arg.get_long() == Some(long) && arg.get_action().takes_values())
+            {
+                option_value = Some(long);
+            }
             continue;
         }
         if positional.is_empty()
@@ -79,11 +96,22 @@ pub(crate) fn complete(command: Command, state: &State, mut words: Vec<String>) 
         }
     }
     let mut candidates = BTreeSet::new();
-    if let Some("--key") = words.last().filter(|_| option_value).map(String::as_str) {
+    if prefix.starts_with("--key=") {
+        candidates.extend(state.keys.keys().map(|name| format!("--key={name}")));
+    } else if option_value == Some("key") {
         candidates.extend(state.keys.keys().cloned());
+    } else if option_value.is_some() {
+        return Ok(());
     } else if prefix.starts_with('-') {
+        let context = if path.is_empty() && !positional.is_empty() {
+            command.find_subcommand("connect").unwrap_or(node)
+        } else {
+            node
+        };
         candidates.extend(
-            node.get_arguments()
+            context
+                .get_arguments()
+                .chain(command.get_arguments())
                 .filter(|arg| !arg.is_hide_set())
                 .filter_map(|arg| arg.get_long())
                 .map(|name| format!("--{name}")),
@@ -92,9 +120,15 @@ pub(crate) fn complete(command: Command, state: &State, mut words: Vec<String>) 
         candidates.extend(
             node.get_subcommands()
                 .filter(|sub| !sub.is_hide_set())
-                .map(|sub| sub.get_name().to_owned()),
+                .flat_map(|sub| std::iter::once(sub.get_name()).chain(sub.get_visible_aliases()))
+                .map(str::to_owned),
         );
         candidates.extend(in_values(state, &path, &positional));
+        if matches!(path.as_slice(), [] | ["connect"]) && !prefix.is_empty() {
+            candidates.extend(state.hosts.iter().flat_map(|(name, host)| {
+                host.users.iter().map(move |user| format!("{user}@{name}"))
+            }));
+        }
     } else {
         candidates.extend(in_values(state, &path, &positional));
     }
@@ -125,7 +159,15 @@ fn in_values(state: &State, path: &[&str], words: &[&str]) -> Vec<String> {
         (["host", "test"], [host])
         | (["host", "remote", _], [host])
         | (["user", "keys" | "bind" | "unbind" | "default" | "rm"], [host]) => accounts(host),
-        (["user", "bind" | "unbind"], [_, _]) => keys(),
+        (["user", "bind"], [_, _]) => keys(),
+        (["user", "unbind"], [host, user]) => state
+            .hosts
+            .get(*host)
+            .and_then(|host| host.bindings.get(*user))
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect(),
         (
             [
                 "key",

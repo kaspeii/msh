@@ -1,4 +1,4 @@
-use crate::{Result, store};
+use crate::{Result, permissions, store};
 use serde::{Deserialize, Serialize};
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use std::fs;
@@ -50,8 +50,9 @@ impl KeyKind {
 
     pub(crate) fn read_public(self, directory: &Path) -> Result<PublicKey> {
         let public_path = self.public_file(directory);
-        store::check_type(directory, true)?;
-        store::check_type(&public_path, false)?;
+        permissions::parents(directory)?;
+        permissions::managed(directory, true, false)?;
+        permissions::managed(&public_path, false, false)?;
         let public = PublicKey::read_openssh_file(&public_path)?;
         if Self::from_public(&public)? != self {
             return Err("public key algorithm differs from stored metadata".into());
@@ -62,7 +63,7 @@ impl KeyKind {
     pub(crate) fn read_info(self, directory: &Path) -> Result<KeyInfo> {
         let public = self.read_public(directory)?;
         let private_path = self.private_file(directory);
-        store::check_type(&private_path, false)?;
+        permissions::managed(&private_path, false, true)?;
         let protected = PrivateKey::read_openssh_file(&private_path)
             .ok()
             .map(|private| private.is_encrypted());
@@ -127,7 +128,10 @@ impl PreparedKey {
     }
 
     pub(crate) fn duplicate(root: &Path, source: &Path, kind: KeyKind) -> Result<Self> {
-        store::check_type(source, true)?;
+        permissions::parents(source)?;
+        permissions::managed(source, true, false)?;
+        permissions::managed(&kind.private_file(source), false, true)?;
+        permissions::managed(&kind.public_file(source), false, false)?;
         let dir = staging(root)?;
         copy_file(&kind.private_file(source), &kind.private_file(dir.path()))?;
         copy_file(&kind.public_file(source), &kind.public_file(dir.path()))?;
@@ -164,7 +168,7 @@ fn validate_pair(
 ) -> Result<()> {
     let expected = kind.read_public(directory)?;
     let private_path = kind.private_file(directory);
-    store::check_type(&private_path, false)?;
+    permissions::managed(&private_path, false, true)?;
     let private = PrivateKey::read_openssh_file(&private_path);
     if let Ok(parsed) = &private {
         if parsed.public_key().key_data() != expected.key_data() {
@@ -205,7 +209,9 @@ fn validate_pair(
 }
 
 fn staging(root: &Path) -> Result<tempfile::TempDir> {
+    permissions::parents(root)?;
     store::ensure_directory(root)?;
+    permissions::managed(root, true, false)?;
     let directory = tempfile::Builder::new()
         .prefix(".msh-key-")
         .tempdir_in(root)?;
@@ -240,8 +246,10 @@ fn new_private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
-#[cfg(not(windows))]
-pub(crate) fn protect_staging(_path: &Path) -> Result<()> {
+#[cfg(unix)]
+pub(crate) fn protect_staging(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -275,7 +283,8 @@ pub(crate) fn protect_staging(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn remove_pair(directory: &Path, kind: KeyKind) -> Result<()> {
-    store::check_type(directory, true)?;
+    permissions::parents(directory)?;
+    permissions::managed(directory, true, false)?;
     let private = kind.private_file(directory);
     let public = kind.public_file(directory);
     for entry in fs::read_dir(directory)? {
@@ -287,7 +296,7 @@ pub(crate) fn remove_pair(directory: &Path, kind: KeyKind) -> Result<()> {
             )
             .into());
         }
-        store::check_type(&path, false)?;
+        permissions::managed(&path, false, path == private)?;
     }
     for path in [private, public] {
         if store::metadata(&path)?.is_some() {

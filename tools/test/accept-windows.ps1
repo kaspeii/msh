@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ('msh-native-' + [guid]::NewGuid())
+$work = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ('msh-native-' + [guid]::NewGuid())
 $null = New-Item -ItemType Directory -Path $work
 $oldSshDirectory = $env:MSH_SSH_DIR
 $oldStateDirectory = $env:MSH_STATE_DIR
@@ -62,6 +62,19 @@ try {
     & icacls.exe $privateKey
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the generated key ACL' }
     Write-Host 'Check that the test key ACL permits only the owner and any permitted system identities.'
+
+    $generatedConfig = Join-Path $env:MSH_STATE_DIR 'config'
+    & icacls.exe $generatedConfig /grant '*S-1-5-32-545:(W)' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create an unsafe ACL on the disposable config' }
+    try {
+        & $mshPath h ls
+        if ($LASTEXITCODE -eq 0) { throw 'msh accepted a config writable by other users' }
+    }
+    finally {
+        & icacls.exe $generatedConfig /remove:g '*S-1-5-32-545' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not restore the disposable config ACL' }
+    }
+    Invoke-Msh h ls
 
     Write-Host 'In the remote shell, run the following, then exit:'
     Write-Host 'printf "msh-native-clipboard" | msh-copy; msh-paste'

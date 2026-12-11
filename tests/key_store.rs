@@ -31,6 +31,10 @@ fn v03_and_v14_create_bind_publish_rename_and_remove() {
         &["h", "add", "staging", "stage.example", "--no-passphrase"],
     );
     assert!(ok(root, &["h", "show", "staging"]).contains("root (only user)"));
+    assert_eq!(
+        ok(root, &["u", "ls", "staging"]),
+        "USER\tDEFAULT\tKEYS\nroot\tonly user\tstaging\n"
+    );
     let public = ok(root, &["k", "pub", "staging"]);
     assert!(public.starts_with("ssh-ed25519 "));
     assert_eq!(public.lines().count(), 1);
@@ -161,6 +165,11 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
     let old_config = fs::read_to_string(root.join("config")).unwrap();
     ok(root, &["k", "rename", "staging", "work"]);
     fs::create_dir(root.join("keys/staging")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("keys/staging"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     for file in ["id_ed25519", "id_ed25519.pub"] {
         fs::copy(
             root.join("keys/work").join(file),
@@ -183,6 +192,75 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
     assert!(!root.join("recovery.toml").exists());
     assert_eq!(
         fs::read_to_string(root.join("keys/user-notes")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn v04_repairs_missing_and_modified_projection_without_recovery_record() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    ok(root, &["h", "add", "staging", "stage.example", "--no-key"]);
+    let config = root.join("config");
+    let state = root.join("state.toml");
+    let original = fs::read(&config).unwrap();
+    fs::remove_file(&config).unwrap();
+    ok(root, &["h", "edit", "staging", "--port", "22"]);
+    assert_eq!(fs::read(&config).unwrap(), original);
+    fs::write(&config, "damaged").unwrap();
+    let earlier_state = fs::read(&state).unwrap();
+    let failed = msh(root, &["u", "add", "staging", "root"]);
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(&config).unwrap(), original);
+    assert_eq!(fs::read(&state).unwrap(), earlier_state);
+    assert!(!root.join("recovery.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn v03_rejects_writable_parents_and_exposed_private_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("profile");
+    ok(&root, &["k", "add", "work", "--no-passphrase"]);
+    let chmod =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    chmod(sandbox.path(), 0o777);
+    assert!(!msh(&root, &["k", "ls"]).status.success());
+    chmod(sandbox.path(), 0o700);
+    chmod(&root.join("config"), 0o666);
+    assert!(!msh(&root, &["k", "ls"]).status.success());
+    chmod(&root.join("config"), 0o600);
+    chmod(&root.join("keys/work/id_ed25519"), 0o644);
+    assert!(!msh(&root, &["k", "show", "work"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn v13_pairing_follows_endpoint_and_last_account_reference() {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    for alias in ["primary", "secondary"] {
+        ok(root, &["h", "add", alias, "server.example", "--no-key"]);
+    }
+    let pairs = root.join("pairings");
+    fs::create_dir(&pairs).unwrap();
+    fs::set_permissions(&pairs, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = msh::clipboard_protocol::identity(b"root:server.example:22");
+    let path = pairs.join(id);
+    fs::write(&path, [1; 32]).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(pairs.join("user-notes"), "keep").unwrap();
+
+    ok(root, &["h", "rename", "primary", "renamed"]);
+    assert!(path.exists());
+    ok(root, &["u", "rm", "secondary", "root", "--yes"]);
+    assert!(path.exists());
+    ok(root, &["h", "edit", "renamed", "--port", "2222"]);
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(pairs.join("user-notes")).unwrap(),
         "keep"
     );
 }

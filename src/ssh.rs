@@ -1,10 +1,10 @@
 use crate::{
     Result, integration,
     model::{Host, State},
-    store,
+    permissions, store,
 };
 use ssh_key::{HashAlg, PublicKey};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,10 @@ impl Target {
 
     fn basic(&self) -> Result<Command> {
         let mut ssh = Command::new("ssh");
-        ssh.args(["-l", &self.user, "-p", &self.port.to_string()]);
+        if !self.user.is_empty() {
+            ssh.args(["-l", &self.user]);
+        }
+        ssh.args(["-p", &self.port.to_string()]);
         option(&mut ssh, "HostName", &self.hostname);
         // A pre-existing master can use a different key or trust decision.
         option(&mut ssh, "ControlPath", "none");
@@ -90,6 +93,8 @@ impl Target {
             strict_policy(&effective),
         );
         for key in &self.identities {
+            permissions::parents(key)?;
+            permissions::managed(key, false, true)?;
             command.arg("-i").arg(key);
         }
         Ok(command)
@@ -97,6 +102,15 @@ impl Target {
 
     pub(crate) fn destination(&self, command: &mut Command) {
         command.arg("--").arg(&self.alias);
+    }
+
+    pub(crate) fn ensure_current(&self, state: &State) -> Result<()> {
+        let host = state.host(&self.alias)?;
+        host.require_user(&self.user)?;
+        if host.hostname != self.hostname || host.port != self.port {
+            return Err("host endpoint changed; retry the operation".into());
+        }
+        Ok(())
     }
 
     fn effective(&self, include_identities: bool) -> Result<BTreeMap<String, Vec<String>>> {
@@ -128,11 +142,16 @@ impl Target {
         Ok(values)
     }
 
-    pub(crate) fn test_key(&self, identity: &Path) -> Result<()> {
-        store::check_type(identity, false)?;
+    pub(crate) fn test_key(
+        &self,
+        store: &store::Store,
+        identity: &Path,
+        expected: &PublicKey,
+    ) -> Result<()> {
+        permissions::parents(identity)?;
+        permissions::managed(identity, false, true)?;
         let effective = self.effective(false)?;
-        let directory = tempfile::tempdir()?;
-        crate::keys::protect_staging(directory.path())?;
+        let directory = store.private_tempdir()?;
         let config_path = directory.path().join("config");
         let mut config = std::fs::File::create(&config_path)?;
         writeln!(config, "Host *")?;
@@ -187,6 +206,8 @@ impl Target {
         config.flush()?;
         drop(config);
         let mut command = Command::new("ssh");
+        let log = directory.path().join("authentication.log");
+        command.args(["-v", "-E"]).arg(&log);
         command.arg("-F").arg(&config_path).args([
             "-T",
             "-l",
@@ -201,6 +222,11 @@ impl Target {
             ("IdentityAgent", "none"),
             ("CertificateFile", "none"),
             ("PreferredAuthentications", "publickey"),
+            ("PasswordAuthentication", "no"),
+            ("KbdInteractiveAuthentication", "no"),
+            ("HostbasedAuthentication", "no"),
+            ("GSSAPIAuthentication", "no"),
+            ("FingerprintHash", "sha256"),
             ("UpdateHostKeys", "no"),
         ] {
             option(&mut command, key, value);
@@ -211,8 +237,38 @@ impl Target {
         command.arg("-i").arg(identity);
         self.destination(&mut command);
         let status = command.arg("true").status()?;
-        require_success(status)
+        let diagnostics = std::fs::read_to_string(&log).unwrap_or_default();
+        if !status.success() {
+            for line in diagnostics
+                .lines()
+                .filter(|line| !line.starts_with("debug"))
+            {
+                eprintln!("{line}");
+            }
+            return require_success(status);
+        }
+        let fingerprint = expected.fingerprint(HashAlg::Sha256).to_string();
+        if !confirmed_publickey(&diagnostics, &fingerprint) {
+            return Err("OpenSSH did not confirm authentication with the requested key".into());
+        }
+        Ok(())
     }
+}
+
+fn confirmed_publickey(log: &str, fingerprint: &str) -> bool {
+    let mut accepted_requested = false;
+    for line in log.lines() {
+        if let Some(entry) = line.strip_prefix("debug1: Server accepts key: ") {
+            let words: Vec<_> = entry.split_ascii_whitespace().collect();
+            accepted_requested = words.windows(2).any(|fields| {
+                matches!(fields[0], "ED25519" | "ECDSA" | "RSA") && fields[1] == fingerprint
+            });
+        }
+        if line.starts_with("Authenticated to ") {
+            return accepted_requested && line.ends_with(" using \"publickey\".");
+        }
+    }
+    false
 }
 
 fn strict_policy(values: &BTreeMap<String, Vec<String>>) -> &'static str {
@@ -242,36 +298,175 @@ pub(crate) fn require_success(status: std::process::ExitStatus) -> Result<()> {
     }
 }
 
-pub(crate) fn known_fingerprints(store: &store::Store, host: &Host) -> Result<Vec<String>> {
+struct KnownHosts {
+    primary: PathBuf,
+    others: BTreeSet<PathBuf>,
+    algorithms: Vec<String>,
+}
+
+fn incompatible(setting: &str) -> Box<dyn std::error::Error> {
+    format!("effective OpenSSH {setting} is not managed by msh; use OpenSSH to manage server trust")
+        .into()
+}
+
+fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHosts> {
+    let directory = store.ssh_dir()?;
+    let primary = directory.join("known_hosts");
+    let secondary = directory.join("known_hosts2");
+    let path_format = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let primary_name = path_format(&primary);
+    let secondary_name = path_format(&secondary);
+    let mut others = BTreeSet::new();
+    let mut algorithms = Vec::new();
+    let users = if host.users.is_empty() {
+        vec![""]
+    } else {
+        host.users.iter().map(String::as_str).collect()
+    };
+    for user in users {
+        let target = Target {
+            alias: alias.to_owned(),
+            hostname: host.hostname.clone(),
+            port: host.port,
+            user: user.to_owned(),
+            identities: Vec::new(),
+            ssh_dir: Some(directory.to_owned()),
+            batch: true,
+        };
+        let effective = target.effective(false)?;
+        for setting in ["hostkeyalias", "revokedhostkeys"] {
+            if effective.contains_key(setting) {
+                return Err(incompatible(setting));
+            }
+        }
+        for setting in ["proxycommand", "proxyjump", "knownhostscommand"] {
+            if effective
+                .get(setting)
+                .is_some_and(|options| options.iter().any(|option| option != "none"))
+            {
+                return Err(incompatible(setting));
+            }
+        }
+        for setting in [
+            "canonicalizehostname",
+            "verifyhostkeydns",
+            "checkhostip",
+            "hashknownhosts",
+        ] {
+            if effective.get(setting).is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| !matches!(option.as_str(), "no" | "false"))
+            }) {
+                return Err(incompatible(setting));
+            }
+        }
+        let files = effective
+            .get("userknownhostsfile")
+            .and_then(|values| values.first())
+            .ok_or_else(|| incompatible("UserKnownHostsFile"))?;
+        let files = files.replace('\\', "/");
+        let files = files.trim().trim_matches('"');
+        if files == format!("{primary_name} {secondary_name}") {
+            others.insert(secondary.clone());
+        } else if files != primary_name {
+            return Err(incompatible("UserKnownHostsFile"));
+        }
+        if let Some(paths) = effective.get("globalknownhostsfile") {
+            let prefix = if cfg!(windows) {
+                "__PROGRAMDATA__/ssh"
+            } else {
+                "/etc/ssh"
+            };
+            for path in paths.iter().flat_map(|line| line.split_ascii_whitespace()) {
+                let path = path.replace('\\', "/");
+                if path == "none" {
+                    continue;
+                }
+                let filename = path
+                    .strip_prefix(prefix)
+                    .and_then(|path| path.strip_prefix('/'));
+                let Some(filename @ ("ssh_known_hosts" | "ssh_known_hosts2")) = filename else {
+                    return Err(incompatible("GlobalKnownHostsFile"));
+                };
+                #[cfg(windows)]
+                let root =
+                    PathBuf::from(std::env::var_os("PROGRAMDATA").ok_or("PROGRAMDATA is missing")?)
+                        .join("ssh");
+                #[cfg(not(windows))]
+                let root = PathBuf::from(prefix);
+                others.insert(root.join(filename));
+            }
+        }
+        if let Some(values) = effective.get("hostkeyalgorithms") {
+            algorithms.extend(values.iter().cloned());
+        }
+    }
+    Ok(KnownHosts {
+        primary,
+        others,
+        algorithms,
+    })
+}
+
+pub(crate) fn known_fingerprints(
+    store: &store::Store,
+    alias: &str,
+    host: &Host,
+) -> Result<Vec<String>> {
     // A standalone overridden profile has no user known_hosts until one is supplied.
-    let Ok(directory) = store.ssh_dir() else {
+    if store.ssh_dir().is_err() {
         return Ok(Vec::new());
-    };
-    let path = directory.join("known_hosts");
-    let Some(text) = store::read_optional(&path)? else {
-        return Ok(Vec::new());
-    };
-    let mut fingerprints = Vec::new();
-    for (number, _) in known_lines(&path, &endpoint(host))? {
-        if let Some(line) = text.lines().nth(number - 1) {
+    }
+    let paths = known_hosts(store, alias, host)?;
+    let mut fingerprints = BTreeSet::new();
+    for path in std::iter::once(paths.primary).chain(paths.others) {
+        let Some(text) = store::read_optional(&path)? else {
+            continue;
+        };
+        for (number, _) in known_lines(&path, &endpoint(host))? {
+            let line = text
+                .lines()
+                .nth(number - 1)
+                .ok_or("known_hosts changed during lookup")?;
             let mut fields = line.split_ascii_whitespace();
             if fields.next().is_some_and(|name| name.starts_with('@')) {
-                continue;
+                return Err(incompatible("marked known_hosts entry"));
             }
             if let (Some(kind), Some(data)) = (fields.next(), fields.next()) {
                 let key = PublicKey::from_openssh(&format!("{kind} {data}"))?;
-                fingerprints.push(key.fingerprint(HashAlg::Sha256).to_string());
+                fingerprints.insert(key.fingerprint(HashAlg::Sha256).to_string());
             }
         }
     }
-    Ok(fingerprints)
+    Ok(fingerprints.into_iter().collect())
 }
 
-pub(crate) fn trust_host(store: &store::Store, host: &Host, expected: &str) -> Result<()> {
+pub(crate) fn trust_host(
+    store: &store::Store,
+    alias: &str,
+    host: &Host,
+    expected: &str,
+) -> Result<()> {
+    let _lock = store.lock()?;
+    let state = store.read_for_write()?;
+    let current = state.host(alias)?;
+    if current.hostname != host.hostname || current.port != host.port {
+        return Err("host endpoint changed; verify its fingerprint again".into());
+    }
+    let paths = known_hosts(store, alias, current)?;
+    let destination = endpoint(host);
+    for path in &paths.others {
+        if store::read_optional(path)?.is_some() && !known_lines(path, &destination)?.is_empty() {
+            return Err(incompatible(&format!(
+                "additional known_hosts source {}",
+                path.display()
+            )));
+        }
+    }
     let output = Command::new("ssh-keyscan")
         .args(["-T", "8", "-p", &host.port.to_string(), &host.hostname])
         .output()?;
-    let destination = endpoint(host);
     let candidate = String::from_utf8(output.stdout)?
         .lines()
         .filter_map(|line| {
@@ -281,13 +476,26 @@ pub(crate) fn trust_host(store: &store::Store, host: &Host, expected: &str) -> R
         .find(|key| key.fingerprint(HashAlg::Sha256).to_string() == expected);
     let candidate = match candidate {
         Some(key) => key,
-        None => probe_with_ssh(host, expected)?
+        None => probe_with_ssh(store, host, expected)?
             .ok_or("server did not present a key matching the supplied SHA256 fingerprint")?,
     };
-    let _lock = store.lock()?;
+    let supported = |set: &String| {
+        set.split(',').any(|algorithm| {
+            let key = candidate.algorithm();
+            algorithm == key.as_str()
+                || key.is_rsa() && matches!(algorithm, "rsa-sha2-256" | "rsa-sha2-512")
+        })
+    };
+    if !paths.algorithms.iter().all(supported) {
+        return Err(incompatible("HostKeyAlgorithms"));
+    }
     let dir = store.ssh_dir()?;
+    permissions::parents(&paths.primary)?;
     store::ensure_directory(dir)?;
-    let path = dir.join("known_hosts");
+    let path = paths.primary;
+    if store::metadata(&path)?.is_some() {
+        permissions::managed(&path, false, false)?;
+    }
     let previous = store::read_optional(&path)?;
     let text = previous.as_deref().unwrap_or_default();
     let mut remove = Vec::new();
@@ -331,8 +539,8 @@ pub(crate) fn trust_host(store: &store::Store, host: &Host, expected: &str) -> R
     store::atomic_write(&path, updated.as_bytes())
 }
 
-fn probe_with_ssh(host: &Host, expected: &str) -> Result<Option<PublicKey>> {
-    let directory = tempfile::tempdir()?;
+fn probe_with_ssh(store: &store::Store, host: &Host, expected: &str) -> Result<Option<PublicKey>> {
+    let directory = store.private_tempdir()?;
     let path = directory.path().join("known_hosts");
     let destination = endpoint(host);
     for algorithms in [

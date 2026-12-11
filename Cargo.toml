@@ -17,5 +17,9 @@ ssh-key = { version = "0.6", features = ["ed25519", "encryption", "rsa"] }
 tempfile = "3"
 toml = "0.9"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 arboard = { version = "3.6", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_System_Threading"] }

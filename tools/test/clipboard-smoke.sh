@@ -24,3 +24,25 @@ printf '%s\n' 'msh-paste || exit 6' 'exit 0' |
 grep -Fq 'msh-clipboard-probe' "$work/paste.log" ||
     { cat "$work/paste.log" >&2; exit 1; }
 printf 'Clipboard %s: copy survived exit; paste restricted to trusted connection\n' "${WAYLAND_DISPLAY:+Wayland}${DISPLAY:+X11}"
+
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    mkdir "$work/stubs"
+    cat > "$work/stubs/xclip" <<'PYTHON'
+#!/usr/bin/python3
+import os
+import signal
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(os.environ["MSH_TEST_HANG_MARKER"], "w").close()
+while True:
+    signal.pause()
+PYTHON
+    chmod 700 "$work/stubs/xclip"
+    printf '%s\n' 'msh-paste </dev/null >/dev/null 2>&1 & sleep 2; exit 0' |
+        env PATH="$work/stubs:$PATH" MSH_TEST_HANG_MARKER="$work/started" \
+            timeout 12 script -qefc 'exec "$MSH_TEST_BIN" connect operator@lab --trust' \
+            /dev/null > "$work/hang.log" 2>&1 ||
+        { cat "$work/hang.log" >&2; exit 1; }
+    test -f "$work/started"
+    printf 'Clipboard session exited while its backend ignored the first termination signal\n'
+fi

@@ -2,9 +2,10 @@ use crate::{
     Result, integration, keys,
     keys::{KeyKind, PreparedKey},
     model::State,
+    permissions,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -66,16 +67,33 @@ impl Store {
         self.root.join("pairings")
     }
 
+    pub(crate) fn private_tempdir(&self) -> Result<tempfile::TempDir> {
+        permissions::parents(&self.root)?;
+        permissions::managed(&self.root, true, false)?;
+        let directory = tempfile::Builder::new()
+            .prefix(".msh-tmp-")
+            .tempdir_in(&self.root)?;
+        keys::protect_staging(directory.path())?;
+        Ok(directory)
+    }
+
     pub(crate) fn read(&self) -> Result<State> {
         if metadata(&self.root)?.is_none() {
             return Ok(State::default());
         }
-        check_type(&self.root, true)?;
+        permissions::parents(&self.root)?;
+        permissions::managed(&self.root, true, false)?;
+        for name in ["config", "recovery.toml", "state.lock"] {
+            let path = self.root.join(name);
+            if metadata(&path)?.is_some() {
+                permissions::managed(&path, false, false)?;
+            }
+        }
         let state_path = self.root.join("state.toml");
         if metadata(&state_path)?.is_none() {
             return Ok(State::default());
         }
-        check_type(&state_path, false)?;
+        permissions::managed(&state_path, false, false)?;
         let text = fs::read_to_string(&state_path)?;
         let state: State = toml::from_str(&text)
             .map_err(|error| format!("cannot read {}: {error}", state_path.display()))?;
@@ -92,8 +110,7 @@ impl Store {
         change: impl FnOnce(&mut State, &mut Changes) -> Result<T>,
     ) -> Result<T> {
         let _lock = self.lock()?;
-        let mut state = self.read()?;
-        self.recover(&state)?;
+        let mut state = self.read_for_write()?;
         let state_path = self.root.join("state.toml");
         let previous = read_optional(&state_path)?;
         let mut changes = Changes::default();
@@ -126,23 +143,79 @@ impl Store {
         }
         persist(pending_state, &state_path)?;
         persist(pending_config, &config_path)?;
+        self.prune_pairings(&state)?;
         self.finish_recovery(&state, recovery)?;
         Ok(result)
     }
 
     fn recover(&self, state: &State) -> Result<()> {
-        if let Some(text) = read_optional(&self.root.join("recovery.toml"))? {
-            let recovery: Recovery = toml::from_str(&text)?;
+        let recovery = read_optional(&self.root.join("recovery.toml"))?
+            .map(|text| toml::from_str::<Recovery>(&text))
+            .transpose()?;
+        if let Some(recovery) = &recovery {
             for name in recovery.cleanup.keys() {
                 if crate::model::entity_name(name)? != *name {
                     return Err("invalid key directory in recovery record".into());
                 }
             }
-            atomic_write(
-                &self.root.join("config"),
-                integration::render(state, &self.root)?.as_bytes(),
-            )?;
+        }
+        // The journal protects cleanup, while the canonical state also repairs outside edits.
+        if recovery.is_some() || metadata(&self.root.join("state.toml"))?.is_some() {
+            let path = self.root.join("config");
+            let projection = integration::render(state, &self.root)?;
+            if read_optional(&path)?.as_deref() != Some(&projection) {
+                atomic_write(&path, projection.as_bytes())?;
+            }
+        }
+        if let Some(recovery) = recovery {
             self.finish_recovery(state, recovery)?;
+        }
+        self.prune_pairings(state)?;
+        Ok(())
+    }
+
+    // Call while holding the store lock, before changing a managed resource.
+    pub(crate) fn read_for_write(&self) -> Result<State> {
+        let state = self.read()?;
+        self.recover(&state)?;
+        Ok(state)
+    }
+
+    fn prune_pairings(&self, state: &State) -> Result<()> {
+        let root = self.pairing_root();
+        if metadata(&root)?.is_none() {
+            return Ok(());
+        }
+        permissions::managed(&root, true, true)?;
+        let active: BTreeSet<_> = state
+            .hosts
+            .values()
+            .flat_map(|host| {
+                host.users
+                    .iter()
+                    .map(|user| crate::session::pairing_id(&host.hostname, host.port, user))
+            })
+            .collect();
+        let mut obsolete = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|id| msh::clipboard_protocol::valid_id(id, 32))
+            {
+                let path = entry.path();
+                permissions::managed(&path, false, true)?;
+                if entry.metadata()?.len() != 32 {
+                    return Err(format!("invalid managed pairing at {}", path.display()).into());
+                }
+                if name.to_str().is_some_and(|id| !active.contains(id)) {
+                    obsolete.push(path);
+                }
+            }
+        }
+        for path in obsolete {
+            fs::remove_file(path)?;
         }
         Ok(())
     }
@@ -175,8 +248,7 @@ impl Store {
 
     pub(crate) fn set_integration(&self, enabled: bool) -> Result<()> {
         let _lock = self.lock()?;
-        let state = self.read()?;
-        self.recover(&state)?;
+        let state = self.read_for_write()?;
         let directory = self.ssh_dir()?;
         let user_config = directory.join("config");
         let previous = read_optional(&user_config)?;
@@ -202,12 +274,19 @@ impl Store {
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
+        permissions::parents(&self.root)?;
+        let new = metadata(&self.root)?.is_none();
         ensure_directory(&self.root)?;
         #[cfg(windows)]
-        crate::keys::protect_staging(&self.root)?;
+        if new {
+            crate::keys::protect_staging(&self.root)?;
+        }
+        #[cfg(not(windows))]
+        let _ = new;
+        permissions::managed(&self.root, true, false)?;
         let path = self.root.join("state.lock");
         if metadata(&path)?.is_some() {
-            check_type(&path, false)?;
+            permissions::managed(&path, false, false)?;
         }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);

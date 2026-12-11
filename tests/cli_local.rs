@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 
 fn msh(profile: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_msh"));

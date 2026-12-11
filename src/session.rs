@@ -1,18 +1,18 @@
 use crate::{
-    Result, keys,
+    Result, permissions,
     remote::quote,
     ssh::{self, Target},
     store::{self, Store},
 };
 use msh::clipboard_protocol::{self as wire, INCOMPATIBLE, MAX_TEXT, MISSING, UNPAIRED, VERSION};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
@@ -132,6 +132,7 @@ pub(crate) fn lifecycle(
         }
         "remove" => {
             let _lock = store.lock()?;
+            target.ensure_current(&store.read_for_write()?)?;
             let mut command = target.command()?;
             command.arg("-T");
             target.destination(&mut command);
@@ -167,10 +168,14 @@ fn package_path(requested: Option<&Path>) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn pairing_id(hostname: &str, port: u16, user: &str) -> String {
+    wire::identity(format!("{user}:{hostname}:{port}").as_bytes())
+}
+
 fn pairing_path(store: &Store, target: &Target) -> PathBuf {
-    let id =
-        wire::identity(format!("{}:{}:{}", target.user, target.hostname, target.port).as_bytes());
-    store.pairing_root().join(id)
+    store
+        .pairing_root()
+        .join(pairing_id(&target.hostname, target.port, &target.user))
 }
 
 fn read_pairing(store: &Store, target: &Target) -> Result<Option<[u8; 32]>> {
@@ -178,15 +183,9 @@ fn read_pairing(store: &Store, target: &Target) -> Result<Option<[u8; 32]>> {
     if store::metadata(&path)?.is_none() {
         return Ok(None);
     }
-    store::check_type(&store.pairing_root(), true)?;
-    store::check_type(&path, false)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(&path)?.permissions().mode() & 0o077 != 0 {
-            return Err("msh pairing file is accessible to other users".into());
-        }
-    }
+    permissions::parents(&path)?;
+    permissions::managed(&store.pairing_root(), true, true)?;
+    permissions::managed(&path, false, true)?;
     Ok(Some(
         std::fs::read(path)?
             .try_into()
@@ -207,6 +206,7 @@ fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<()>
         return Err("remote package must be a Linux x86-64 ELF binary up to 32 MiB".into());
     }
     let _lock = store.lock()?;
+    target.ensure_current(&store.read_for_write()?)?;
     let secret = match read_pairing(store, target)? {
         Some(secret) => secret,
         None => wire::random()?,
@@ -232,7 +232,7 @@ fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<()>
     sent?;
     let root = store.pairing_root();
     store::ensure_directory(&root)?;
-    keys::protect_staging(&root)?;
+    permissions::managed(&root, true, true)?;
     store::atomic_write(&pairing_path(store, target), &secret)
 }
 
@@ -246,6 +246,8 @@ pub(crate) fn connect(
     if !io::IsTerminal::is_terminal(&io::stdin()) {
         return Err("msh connect requires an interactive terminal".into());
     }
+    #[cfg(not(windows))]
+    check_clipboard_backend(trust)?;
     let mut pairing = read_pairing(store, target)?;
     let mut installed = false;
     loop {
@@ -271,8 +273,12 @@ pub(crate) fn connect(
             ssh::option(&mut command, "ServerAliveInterval", "15");
             ssh::option(&mut command, "ServerAliveCountMax", "3");
             target.destination(&mut command);
+            let script = format!(
+                "binary=\"$HOME/.msh-remote/bin/msh-remote\"; [ -x \"$binary\" ] || exit {MISSING}; [ \"$(\"$binary\" --version)\" = {VERSION} ] || exit {INCOMPATIBLE}; exec \"$binary\" run \"$@\""
+            );
             command.arg(format!(
-                "binary=\"$HOME/.msh-remote/bin/msh-remote\"; [ -x \"$binary\" ] || exit {MISSING}; [ \"$(\"$binary\" --version)\" = {VERSION} ] || exit {INCOMPATIBLE}; exec \"$binary\" run {client} {session}{remote_argument}"
+                "sh -c {} msh-remote {client} {session}{remote_argument}",
+                quote(&script)
             ));
             let status = command.status()?;
             drop(bridge);
@@ -303,6 +309,8 @@ struct Bridge {
     port: u16,
 }
 
+const MAX_REQUESTS: usize = 4;
+
 impl Bridge {
     fn start(secret: [u8; 32], session: String, trusted: bool) -> Result<Self> {
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
@@ -311,16 +319,47 @@ impl Bridge {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&stop);
         let worker = thread::spawn(move || {
+            let clipboard_lock = Arc::new(Mutex::new(()));
+            let mut active: Vec<(TcpStream, thread::JoinHandle<()>)> = Vec::new();
             while !signal.load(Ordering::Acquire) {
+                let mut index = 0;
+                while index < active.len() {
+                    if active[index].1.is_finished() {
+                        let (_, worker) = active.swap_remove(index);
+                        let _ = worker.join();
+                    } else {
+                        index += 1;
+                    }
+                }
+                if active.len() == MAX_REQUESTS {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 match listener.accept() {
                     Ok((socket, _)) => {
-                        let _ = serve(socket, &secret, &session, trusted, &signal);
+                        let Ok(cancel) = socket.try_clone() else {
+                            continue;
+                        };
+                        let session = session.clone();
+                        let signal = Arc::clone(&signal);
+                        let clipboard_lock = Arc::clone(&clipboard_lock);
+                        let worker = thread::spawn(move || {
+                            let _ =
+                                serve(socket, &secret, &session, trusted, &signal, &clipboard_lock);
+                        });
+                        active.push((cancel, worker));
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20))
                     }
                     Err(_) => break,
                 }
+            }
+            for (socket, _) in &active {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for (_, worker) in active {
+                let _ = worker.join();
             }
         });
         Ok(Self {
@@ -396,6 +435,7 @@ fn serve(
     session: &str,
     trusted: bool,
     stop: &AtomicBool,
+    clipboard_lock: &Mutex<()>,
 ) -> Result<()> {
     // Winsock can inherit the listener's nonblocking mode on an accepted socket.
     stream.set_nonblocking(false)?;
@@ -411,6 +451,7 @@ fn serve(
         trusted,
     )
     .and_then(|(paste, data)| {
+        let _access = clipboard_lock.lock().map_err(|_| "clipboard lock failed")?;
         if stop.load(Ordering::Acquire) {
             return Err("clipboard session ended".into());
         }
@@ -424,6 +465,33 @@ fn serve(
         Err(error) => {
             stream.write_all(&[1])?;
             wire::write_body(stream, error.to_string().as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_clipboard_backend(trusted: bool) -> Result<()> {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+    if !wayland && !std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+        return Err("msh connect needs a Wayland or X11 desktop for the system clipboard".into());
+    }
+    let mut programs = vec![
+        "timeout",
+        "setsid",
+        if wayland { "wl-copy" } else { "xclip" },
+    ];
+    if wayland && trusted {
+        programs.push("wl-paste");
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for program in programs {
+        if !std::env::split_paths(&path).any(|dir| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(dir.join(program))
+                .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+        }) {
+            return Err(format!("missing clipboard utility '{program}'; install the clipboard backend before using msh connect").into());
         }
     }
     Ok(())
@@ -445,11 +513,12 @@ fn clipboard(paste: bool, data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn clipboard(paste: bool, data: &[u8]) -> Result<Vec<u8>> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
     let mut command = if paste {
         let mut command = Command::new("timeout");
         command.args([
             "--foreground",
+            "--kill-after=1s",
             "5s",
             if wayland { "wl-paste" } else { "xclip" },
         ]);
@@ -462,6 +531,7 @@ fn clipboard(paste: bool, data: &[u8]) -> Result<Vec<u8>> {
             "--wait",
             "timeout",
             "--foreground",
+            "--kill-after=1s",
             "5s",
             if wayland { "wl-copy" } else { "xclip" },
         ]);
@@ -526,6 +596,43 @@ fn clipboard(paste: bool, data: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_requests_can_wait_for_input_and_shutdown_interrupts_them() {
+        let secret = [23; 32];
+        let bridge = Bridge::start(secret, "session".to_owned(), false).unwrap();
+        let connect = || {
+            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, bridge.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+        };
+        let mut active = Vec::new();
+        for _ in 0..MAX_REQUESTS {
+            let mut socket = connect();
+            wire::challenge_bridge(&mut socket, &secret, "session").unwrap();
+            active.push(socket);
+        }
+        let mut pending = connect();
+        pending
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        pending.write_all(&[0; 16]).unwrap();
+        assert!(pending.read_exact(&mut [0]).is_err());
+        drop(active.pop());
+        pending
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        pending.read_exact(&mut [0; 48]).unwrap();
+
+        let closing = Instant::now();
+        drop(bridge);
+        assert!(closing.elapsed() < Duration::from_secs(2));
+        for mut socket in active {
+            assert!(!matches!(socket.read(&mut [0]), Ok(1..)));
+        }
+    }
 
     #[test]
     fn closing_one_session_does_not_grant_or_revoke_the_other_sessions_permissions() {

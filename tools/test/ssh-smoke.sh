@@ -20,7 +20,9 @@ cleanup() {
 trap cleanup EXIT
 
 useradd -m -g users -s /bin/sh operator
-useradd -m -g users -s /bin/sh deploy
+useradd -m -g users -s /usr/bin/fish deploy
+useradd -m -g users -s /bin/sh guest
+passwd -d guest >/dev/null
 printf '%s\n' 'operator:fixture-password' 'deploy:fixture-password' | chpasswd
 mkdir -p /run/sshd
 ssh-keygen -q -t ed25519 -N '' -f "$run_dir/host"
@@ -36,6 +38,7 @@ Port 2222
 HostKey $run_dir/host
 UsePAM no
 PasswordAuthentication yes
+PermitEmptyPasswords yes
 KbdInteractiveAuthentication no
 PermitRootLogin no
 Subsystem sftp internal-sftp
@@ -89,6 +92,13 @@ if [ "$#" -gt 0 ]; then
     "$msh" h add lab 127.0.0.1 operator 2222 --no-passphrase
     "$msh" k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
     "$msh" h test lab --key bootstrap
+    "$msh" h add noauth 127.0.0.1 guest 2222 --key bootstrap
+    "$msh" --non-interactive h test noauth
+    if "$msh" --non-interactive h test noauth --key bootstrap >"$run_dir/noauth.log" 2>&1; then
+        echo 'A server accepting the none method incorrectly passed the strict key test' >&2
+        exit 1
+    fi
+    grep -Fq 'did not confirm authentication with the requested key' "$run_dir/noauth.log"
     if "$msh" h test lab --key lab 2>"$run_dir/negative.log"; then
         echo 'A different authorized key incorrectly passed the strict key test' >&2
         exit 1
@@ -119,6 +129,33 @@ if [ "$#" -gt 0 ]; then
     cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-original"
     "$msh" h trust lab --fingerprint "$old_host_key" --yes
     "$msh" h test lab --key bootstrap
+    cp "$MSH_SSH_DIR/config" "$run_dir/client-original"
+    printf 'Host lab\n    HostKeyAlias another-name\n    ProxyCommand touch %s\n' "$run_dir/proxy-ran" > "$run_dir/conflict"
+    cat "$run_dir/client-original" >> "$run_dir/conflict"
+    cp "$run_dir/conflict" "$MSH_SSH_DIR/config"
+    cp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-after-trust"
+    if "$msh" h trust lab --fingerprint "$old_host_key" --yes > "$run_dir/incompatible.log" 2>&1; then
+        echo 'An incompatible OpenSSH configuration unexpectedly updated trust' >&2
+        exit 1
+    fi
+    grep -Fq 'use OpenSSH to manage server trust' "$run_dir/incompatible.log"
+    cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-after-trust"
+    test ! -e "$run_dir/proxy-ran"
+    if "$msh" h show lab > "$run_dir/incompatible-show.log" 2>&1; then
+        echo 'An incompatible OpenSSH configuration was not reported by host show' >&2
+        exit 1
+    fi
+    grep -Fq 'use OpenSSH to manage server trust' "$run_dir/incompatible-show.log"
+    printf 'Host lab\n    HostKeyAlias none\n' > "$run_dir/conflict"
+    cat "$run_dir/client-original" >> "$run_dir/conflict"
+    cp "$run_dir/conflict" "$MSH_SSH_DIR/config"
+    if "$msh" h trust lab --fingerprint "$old_host_key" --yes > "$run_dir/alias.log" 2>&1; then
+        echo 'A literal HostKeyAlias unexpectedly updated the default endpoint' >&2
+        exit 1
+    fi
+    grep -Fq 'hostkeyalias' "$run_dir/alias.log"
+    cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-after-trust"
+    cp "$run_dir/client-original" "$MSH_SSH_DIR/config"
     printf 'msh remote checks: install, repeat, revoke, strict identity and host fingerprint passed\n'
     "$msh" h add password 127.0.0.1 deploy 2222 --no-passphrase
     export MSH_TEST_BIN="$msh"
@@ -155,7 +192,7 @@ if [ "$#" -gt 1 ]; then
         timeout 10 script -qefc 'exec "$MSH_TEST_BIN" k install lab' /dev/null > "$run_dir/choose-key.log" 2>&1 ||
         { cat "$run_dir/choose-key.log" >&2; exit 1; }
     "$msh" h test lab deploy --key lab
-    (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf 'test "$(id -un)" = deploy; exit $?\n') |
+    (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf 'test (id -un) = deploy; and status is-interactive; exit $status\n') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
             /dev/null > "$run_dir/choose-connect.log" 2>&1 ||
         { cat "$run_dir/choose-connect.log" >&2; exit 1; }
@@ -169,6 +206,13 @@ if [ "$#" -gt 1 ]; then
 
     cp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    if env -u DISPLAY -u WAYLAND_DISPLAY timeout 10 script -qefc \
+        'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
+        /dev/null > "$run_dir/no-backend.log" 2>&1 </dev/null; then
+        echo 'An extended SSH session unexpectedly opened without a display' >&2
+        exit 1
+    fi
+    grep -Fq 'needs a Wayland or X11 desktop' "$run_dir/no-backend.log"
     if "$msh" connect lab </dev/null >"$run_dir/no-tty.log" 2>&1; then
         echo 'A noninteractive connect unexpectedly succeeded' >&2
         exit 1
@@ -209,7 +253,7 @@ if [ "$#" -gt 1 ]; then
         cat "$run_dir/sway.log" >&2
         exit 1
     fi
-    XDG_RUNTIME_DIR="$wayland_runtime" WAYLAND_DISPLAY="$socket" sh /msh-test/clipboard-smoke.sh
+    env -u DISPLAY XDG_RUNTIME_DIR="$wayland_runtime" WAYLAND_DISPLAY="$socket" sh /msh-test/clipboard-smoke.sh
     sh /msh-test/disconnect-smoke.sh
 
     "$msh" h remote remove lab --yes

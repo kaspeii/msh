@@ -3,6 +3,7 @@ mod completion;
 mod integration;
 mod keys;
 mod model;
+mod permissions;
 mod remote;
 mod session;
 mod ssh;
