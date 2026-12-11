@@ -1,0 +1,9 @@
+services:
+  test:
+    image: msh-test-toolchain:local
+    platform: linux/amd64
+    build:
+      context: ./tools/preflight
+    init: true
+    network_mode: none
+    command: ["/opt/msh-preflight/target/debug/msh-preflight"]
