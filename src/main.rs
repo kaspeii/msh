@@ -1,0 +1,15 @@
+mod cli;
+mod model;
+mod store;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> std::process::ExitCode {
+    match cli::run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("msh: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

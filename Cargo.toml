@@ -1,0 +1,13 @@
+[package]
+name = "msh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+dialoguer = { version = "0.11", default-features = false }
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.9"

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+worktree=$(mktemp -d)
+trap 'rm -rf -- "$worktree"' EXIT
+cp -R /msh-project/. "$worktree/"
+cd "$worktree"
+export CARGO_TARGET_DIR=/opt/msh-preflight/target
+
+case "${1:-check}" in
+    lock)
+        cargo generate-lockfile --offline
+        cat Cargo.lock
+        ;;
+    check)
+        cargo fmt --all -- --check
+        cargo clippy --offline --locked --all-targets -- -D warnings
+        cargo test --offline --locked --all-targets
+        cargo build --offline --locked --release
+        ;;
+    *)
+        printf 'Usage: %s [lock|check]\n' "$0" >&2
+        exit 2
+        ;;
+esac
