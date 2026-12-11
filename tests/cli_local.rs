@@ -1,3 +1,4 @@
+mod common;
 #[cfg(unix)]
 use std::io::Write;
 use std::path::Path;
@@ -34,7 +35,7 @@ fn fails(profile: &Path, args: &[&str], diagnostic: &str) {
 
 #[test]
 fn v01_required_arguments_and_conflicting_modes() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     fails(
         profile.path(),
         &["h", "add", "staging", "--no-key"],
@@ -57,7 +58,7 @@ fn v01_required_arguments_and_conflicting_modes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn v01_partial_input_prompts_on_a_terminal() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let mut process = Command::new("script")
         .args([
             "-qe",
@@ -92,7 +93,7 @@ fn v01_partial_input_prompts_on_a_terminal() {
 
 #[test]
 fn v02_default_user_tracks_explicit_assignment_and_current_accounts() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let path = profile.path();
     ok(path, &["h", "add", "Staging", "stage.example", "--no-key"]);
     assert!(ok(path, &["h", "show", "STAGING"]).contains("root (only user)"));
@@ -121,7 +122,7 @@ fn v02_default_user_tracks_explicit_assignment_and_current_accounts() {
 
 #[test]
 fn v02_host_updates_preserve_accounts_and_reject_invalid_names() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let path = profile.path();
     ok(
         path,
@@ -148,7 +149,7 @@ fn v02_host_updates_preserve_accounts_and_reject_invalid_names() {
 
 #[test]
 fn concurrent_mutations_preserve_both_hosts() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let path = profile.path();
     let mut first = msh(path)
         .args(["h", "add", "first", "first.example", "--no-user"])

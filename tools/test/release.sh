@@ -22,15 +22,4 @@ install -m 644 README.md "$windows/README.md"
 
 "$linux/msh" --version
 x86_64-w64-mingw32-objdump -f "$windows/msh.exe" | grep -q 'pei-x86-64'
-for directory in "$linux" "$windows"; do
-    name=${directory##*/}
-    tar -czf "$worktree/$name.tar.gz" -C "$worktree" "$name"
-    tar -tzf "$worktree/$name.tar.gz"
-    mv -f -- "$worktree/$name.tar.gz" "/msh-dist/$name.tar.gz"
-done
-mkdir "$worktree/unpacked"
-tar -xzf /msh-dist/msh-linux-x86_64.tar.gz -C "$worktree/unpacked"
-MSH_STATE_DIR="$worktree/empty-profile" "$worktree/unpacked/msh-linux-x86_64/msh" h ls
-tar -xzf /msh-dist/msh-windows-x86_64.tar.gz -C "$worktree/unpacked"
-cmp "$worktree/unpacked/msh-windows-x86_64/msh-remote-linux-x86_64" "$linux/msh-remote-linux-x86_64"
-(cd /msh-dist && sha256sum msh-linux-x86_64.tar.gz msh-windows-x86_64.tar.gz > SHA256SUMS)
+sh /msh-test/publish-release.sh "$worktree" /msh-dist

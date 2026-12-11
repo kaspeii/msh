@@ -4,7 +4,7 @@
 
 ## Установка
 
-Из каталога [dist](dist) распакуйте архив для Windows x64 или Linux x86‑64 в свой каталог программ и добавьте его в PATH. Держите `msh-remote-linux-x86_64` рядом с `msh` или `msh.exe`. Клиент передаёт этот файл на Linux-сервер только при установке удалённого компонента.
+Файл `dist/CURRENT` содержит имя каталога актуального комплекта внутри [dist](dist). Из этого комплекта распакуйте архив для Windows x64 или Linux x86‑64 в свой каталог программ и добавьте его в PATH. Держите `msh-remote-linux-x86_64` рядом с `msh` или `msh.exe`. Клиент передаёт этот файл на Linux-сервер только при установке удалённого компонента.
 
 Клиенту нужен OpenSSH с утилитами `ssh`, `ssh-keygen` и `ssh-keyscan`. Для установки и отзыва ключей на Linux используется стандартный пользовательский `~/.ssh/authorized_keys` и обычные утилиты Linux, включая `flock`. Для системного буфера Linux нужны `timeout` из GNU coreutils, `setsid` из util-linux и `xclip` для X11 или `wl-copy` и `wl-paste` для Wayland. При запуске `msh connect` проверяет наличие утилит для выбранного режима. На Windows используется системный буфер обмена.
 
@@ -111,7 +111,7 @@ docker compose -p msh-test -f compose.test.yml run --rm --no-deps -T test sh /ms
 docker compose -p msh-test -f compose.test.yml run --rm --no-deps -T test sh /msh-test/release.sh
 ```
 
-Проверки запускаются без внешней сети. Архивы и файл контрольных сумм появляются в `dist/`. Журнал, результаты контейнерной проверки и статус совместной нативной приёмки ведутся в [PLAN.md](PLAN.md).
+Проверки запускаются без внешней сети. Архивы и файл контрольных сумм появляются вместе в каталоге комплекта, указанном в `dist/CURRENT`. Журнал, результаты контейнерной проверки и статус совместной нативной приёмки ведутся в [PLAN.md](PLAN.md).
 
 ## Совместная проверка на Windows
 
@@ -124,7 +124,7 @@ docker compose -p msh-test -f compose.test.yml --profile native run --rm --no-de
 В другом терминале PowerShell 7 запустите [сценарий приёмки](tools/test/accept-windows.ps1) с отпечатком из вывода. Сценарий создаёт отдельный профиль в `LocalApplicationData` по пути с пробелами и кириллицей. Он проверяет сохранение существующего синтетического алиаса и ключа, отказ при доступном на запись конфиге, отказ для пути через junction, системный OpenSSH и буфер обмена. Оба сценария приёмки отключают SSH-агент и задают синтетические ключи. Следуйте подсказкам для двух SSH-сеансов. Проверку можно повторить из обычной учётной записи Windows без повышения прав.
 
 ```powershell
-.\tools\test\accept-windows.ps1 -Archive .\dist\msh-windows-x86_64.tar.gz -ServerFingerprint 'SHA256:...'
+.\tools\test\accept-windows.ps1 -Archive ".\dist\$(Get-Content .\dist\CURRENT)\msh-windows-x86_64.tar.gz" -ServerFingerprint 'SHA256:...'
 ```
 
 Остановка сервера через Ctrl+C удаляет одноразовый контейнер. Windows-сценарий выводит путь созданного профиля для просмотра результатов.
@@ -134,5 +134,5 @@ docker compose -p msh-test -f compose.test.yml --profile native run --rm --no-de
 Поднимите тот же временный сервер на устройстве, с которого запускается клиент. В Linux запустите [сценарий приёмки](tools/test/accept-linux.sh) с Linux-архивом и отпечатком сервера. Выберите `x11` или `wayland` для активного рабочего стола, либо `both`, если доступны обе среды. Сценарий проверяет хешированный `known_hosts`, права `0600`, SSH/SCP/SFTP, восстановление пользовательского конфига после отключения интеграции и сохранение тестового текста после выхода. Для WSLg подходят обе среды при установленных `xclip` и `wl-clipboard`. Временный профиль хранится в файловой системе Linux и удаляется при выходе из сценария.
 
 ```sh
-sh tools/test/accept-linux.sh dist/msh-linux-x86_64.tar.gz 'SHA256:...' both
+sh tools/test/accept-linux.sh "dist/$(cat dist/CURRENT)/msh-linux-x86_64.tar.gz" 'SHA256:...' both
 ```

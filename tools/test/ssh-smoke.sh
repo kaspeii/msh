@@ -221,6 +221,9 @@ if [ "$#" -gt 1 ]; then
 
     cp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    ssh -F "$run_dir/config" fixture 'mkdir -p ~/.msh-remote/bin && echo existing > ~/.msh-remote/bin/msh-paste'
+    if "$msh" h remote install lab --remote-package "$package"; then exit 1; fi
+    ssh -F "$run_dir/config" fixture 'test ! -L ~/.msh-remote/bin/msh-copy && test "$(cat ~/.msh-remote/bin/msh-paste)" = existing && rm ~/.msh-remote/bin/msh-paste'
     if env -u DISPLAY -u WAYLAND_DISPLAY timeout 10 script -qefc \
         'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
         /dev/null > "$run_dir/no-backend.log" 2>&1 </dev/null; then

@@ -43,6 +43,12 @@ impl Store {
             };
             (ssh_dir.join("msh"), Some(ssh_dir))
         };
+        let default_ssh = directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".ssh"));
+        for directory in ssh_directory.iter().chain(default_ssh.iter()) {
+            if resolved_path(&root)? == resolved_path(directory)? {
+                return Err("state directory must differ from the SSH profile directory".into());
+            }
+        }
         Ok(Self {
             root,
             ssh_directory,
@@ -78,8 +84,12 @@ impl Store {
     }
 
     pub(crate) fn read(&self) -> Result<State> {
+        Ok(self.snapshot()?.0)
+    }
+
+    fn snapshot(&self) -> Result<(State, Option<String>)> {
         if metadata(&self.root)?.is_none() {
-            return Ok(State::default());
+            return Ok((State::default(), None));
         }
         permissions::parents(&self.root)?;
         permissions::managed(&self.root, true, false)?;
@@ -91,14 +101,14 @@ impl Store {
         }
         let state_path = self.root.join("state.toml");
         if metadata(&state_path)?.is_none() {
-            return Ok(State::default());
+            return Ok((State::default(), None));
         }
         permissions::managed(&state_path, false, false)?;
         let text = fs::read_to_string(&state_path)?;
         let state: State = toml::from_str(&text)
             .map_err(|error| format!("cannot read {}: {error}", state_path.display()))?;
         state.validate()?;
-        Ok(state)
+        Ok((state, Some(text)))
     }
 
     pub(crate) fn update<T>(&self, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
@@ -110,9 +120,9 @@ impl Store {
         change: impl FnOnce(&mut State, &mut Changes) -> Result<T>,
     ) -> Result<T> {
         let _lock = self.lock()?;
-        let mut state = self.read_for_write()?;
+        let (mut state, previous) = self.snapshot()?;
+        self.recover(&state)?;
         let state_path = self.root.join("state.toml");
-        let previous = read_optional(&state_path)?;
         let mut changes = Changes::default();
         let result = change(&mut state, &mut changes)?;
         state.validate()?;
@@ -303,6 +313,26 @@ impl Store {
     }
 }
 
+// Resolve existing aliases and retain the suffix of a not-yet-created directory.
+fn resolved_path(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(existing) => Ok(existing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(error)?;
+            let resolved = resolved_path(parent)?;
+            if path.ends_with("..") {
+                Ok(resolved.parent().unwrap_or(&resolved).to_owned())
+            } else {
+                Ok(resolved.join(
+                    path.file_name()
+                        .ok_or_else(|| io::Error::other("invalid directory"))?,
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn override_path(variable: &str) -> Result<Option<PathBuf>> {
     std::env::var_os(variable)
         .map(|value| {
@@ -386,4 +416,36 @@ pub(crate) fn check_type(path: &Path, directory: bool) -> Result<()> {
         return Err(format!("unexpected file type at {}", path.display()).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_edit_survives_transaction() {
+        #[cfg(windows)]
+        let directory =
+            tempfile::tempdir_in(directories::BaseDirs::new().unwrap().data_local_dir()).unwrap();
+        #[cfg(unix)]
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: directory.path().join("state"),
+            ssh_directory: None,
+        };
+        store.update(|_| Ok(())).unwrap();
+        let path = store.root.join("state.toml");
+        let edited = format!("# external edit\n{}", fs::read_to_string(&path).unwrap());
+        let result = store.update(|_| {
+            fs::write(&path, &edited)?;
+            Ok(())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("state changed outside msh")
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), edited);
+    }
 }

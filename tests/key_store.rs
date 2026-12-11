@@ -1,3 +1,4 @@
+mod common;
 use std::{
     fs,
     path::Path,
@@ -24,7 +25,7 @@ fn ok(profile: &Path, args: &[&str]) -> String {
 
 #[test]
 fn v03_and_v14_create_bind_publish_rename_and_remove() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     ok(
         root,
@@ -59,7 +60,7 @@ fn v03_and_v14_create_bind_publish_rename_and_remove() {
 
 #[test]
 fn v03_import_pair_and_reject_mismatch() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     ok(root, &["k", "add", "work", "--no-passphrase"]);
     ok(root, &["k", "add", "other", "--no-passphrase"]);
@@ -112,7 +113,7 @@ fn v03_change_passphrase_preserves_public_key() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
 
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     ok(root, &["k", "add", "work", "--no-passphrase"]);
     let public = ok(root, &["k", "pub", "work"]);
@@ -156,7 +157,7 @@ fn v03_change_passphrase_preserves_public_key() {
 
 #[test]
 fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     ok(
         root,
@@ -198,7 +199,7 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
 
 #[test]
 fn v04_repairs_missing_and_modified_projection_without_recovery_record() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     ok(root, &["h", "add", "staging", "stage.example", "--no-key"]);
     let config = root.join("config");
@@ -220,7 +221,7 @@ fn v04_repairs_missing_and_modified_projection_without_recovery_record() {
 #[test]
 fn v03_rejects_writable_parents_and_exposed_private_key() {
     use std::os::unix::fs::PermissionsExt;
-    let sandbox = tempfile::tempdir().unwrap();
+    let sandbox = common::profile();
     let root = sandbox.path().join("profile");
     ok(&root, &["k", "add", "work", "--no-passphrase"]);
     let chmod =
@@ -239,7 +240,7 @@ fn v03_rejects_writable_parents_and_exposed_private_key() {
 #[test]
 fn v13_pairing_follows_endpoint_and_last_account_reference() {
     use std::os::unix::fs::PermissionsExt;
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     for alias in ["primary", "secondary"] {
         ok(root, &["h", "add", alias, "server.example", "--no-key"]);

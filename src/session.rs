@@ -68,7 +68,15 @@ case "$1" in
         mkdir -p -- "$home/bin" "$home/clients"
         chmod 700 -- "$home" "$home/bin" "$home/clients"
         tmp=$(mktemp -d "$home/.install.XXXXXXXX")
-        trap 'rm -rf -- "$tmp"' EXIT
+        created_links=
+        cleanup_install() {
+            for app in $created_links; do
+                path=$home/bin/$app
+                if [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ]; then rm -- "$path"; fi
+            done
+            rm -rf -- "$tmp"
+        }
+        trap cleanup_install EXIT
         head -c 32 > "$tmp/token"
         [ "$(wc -c < "$tmp/token")" -eq 32 ]
         head -c "$4" > "$tmp/binary"
@@ -85,13 +93,19 @@ case "$1" in
         for app in msh-copy msh-paste; do
             path=$home/bin/$app
             if [ -e "$path" ] || [ -L "$path" ]; then
-                [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ]
-            else
-                ln -s msh-remote "$path"
+                [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ] || exit 1
+            fi
+        done
+        for app in msh-copy msh-paste; do
+            path=$home/bin/$app
+            if [ ! -L "$path" ]; then
+                ln -sT msh-remote "$path"
+                created_links="$created_links $app"
             fi
         done
         mv -Tf -- "$tmp/token" "$home/clients/$2"
         if ! cmp -s -- "$tmp/binary" "$binary"; then mv -Tf -- "$tmp/binary" "$binary"; fi
+        created_links=
         ;;
     *) exit 1 ;;
 esac
@@ -389,18 +403,31 @@ struct Deadline<'a> {
 
 impl Read for Deadline<'_> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(io::Error::other("clipboard session ended"));
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::Error::other("clipboard session ended"));
+            }
+            let timeout = self
+                .until
+                .checked_duration_since(Instant::now())
+                .filter(|time| !time.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "clipboard request timed out")
+                })?;
+            self.socket
+                .set_read_timeout(Some(timeout.min(Duration::from_millis(100))))?;
+            match self.socket.read(data) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
         }
-        let timeout = self
-            .until
-            .checked_duration_since(Instant::now())
-            .filter(|time| !time.is_zero())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::TimedOut, "clipboard request timed out")
-            })?;
-        self.socket.set_read_timeout(Some(timeout))?;
-        self.socket.read(data)
     }
 }
 

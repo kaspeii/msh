@@ -1,3 +1,4 @@
+mod common;
 use std::{
     fs,
     path::Path,
@@ -33,12 +34,14 @@ fn effective(root: &Path, target: &str) -> String {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 #[test]
 fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path().join("профиль ssh");
     fs::create_dir(&root).unwrap();
     let original = "# User config\r\nHost other\r\n    HostName other.example\r\nHost *\r\n    User fallback\r\n";
@@ -79,7 +82,7 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
 
 #[test]
 fn v05_existing_alias_conflict_leaves_config_untouched() {
-    let root = tempfile::tempdir().unwrap();
+    let root = common::profile();
     let original = "Host STAGING\n    HostName existing.example\n";
     fs::write(root.path().join("config"), original).unwrap();
     ok(
@@ -96,7 +99,7 @@ fn v05_existing_alias_conflict_leaves_config_untouched() {
 
 #[test]
 fn v05_generated_include_handles_literal_percent_and_glob_characters() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path().join("ssh %d [fixture]");
     fs::create_dir(&root).unwrap();
     let config = root.join("config");
@@ -120,7 +123,7 @@ fn v05_generated_include_handles_literal_percent_and_glob_characters() {
 #[cfg(unix)]
 #[test]
 fn v05_include_uses_openssh_rules_for_escaped_apostrophes() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     let include = root.join("O'Brien #notes.conf");
     fs::write(
@@ -145,7 +148,7 @@ fn v05_include_uses_openssh_rules_for_escaped_apostrophes() {
 
 #[test]
 fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     let snippets = root.join("ssh snippets");
     fs::create_dir(&snippets).unwrap();
@@ -205,7 +208,7 @@ fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
 #[cfg(unix)]
 #[test]
 fn v06_host_show_is_local_and_warns_when_a_source_is_unreadable() {
-    let profile = tempfile::tempdir().unwrap();
+    let profile = common::profile();
     let root = profile.path();
     let marker = root.join("match-executed");
     fs::write(
@@ -228,4 +231,24 @@ fn v06_host_show_is_local_and_warns_when_a_source_is_unreadable() {
     assert!(String::from_utf8_lossy(&show.stderr).contains("could not read fingerprints"));
     ok(root, &["config", "enable"]);
     assert!(!marker.exists());
+}
+
+#[test]
+fn coincident_profiles_preserve_user_config_before_any_write() {
+    let root = common::profile();
+    let original = b"# existing profile\r\nHost personal\r\n  HostName example.org\r\n";
+    fs::write(root.path().join("config"), original).unwrap();
+    fs::create_dir(root.path().join("nested")).unwrap();
+    for state in [root.path().to_owned(), root.path().join("nested/..")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_msh"))
+            .env("MSH_SSH_DIR", root.path())
+            .env("MSH_STATE_DIR", state)
+            .args(["h", "add", "lab", "example.org", "--no-key"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("must differ"));
+        assert_eq!(fs::read(root.path().join("config")).unwrap(), original);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 }
