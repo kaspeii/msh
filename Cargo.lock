@@ -705,7 +705,6 @@ dependencies = [
  "rustix",
  "serde",
  "sha2",
- "shell-words",
  "ssh-key",
  "tempfile",
  "toml",

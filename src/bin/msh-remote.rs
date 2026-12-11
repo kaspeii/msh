@@ -2,12 +2,14 @@
 mod linux {
     use msh::clipboard_protocol::{self as wire, INCOMPATIBLE, MAX_TEXT, UNPAIRED, VERSION};
     use std::env;
+    use std::ffi::OsString;
     use std::fs;
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, TcpStream};
     use std::num::NonZeroU16;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
     use std::time::Duration;
@@ -91,19 +93,45 @@ mod linux {
             }
             remove_stale(client, session, owner);
         }
+        let bin = home.join("bin");
         let current_path = env::var_os("PATH").unwrap_or_default();
-        let path = env::join_paths(
-            std::iter::once(home.join("bin")).chain(env::split_paths(&current_path)),
-        )?;
+        let path =
+            env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&current_path)))?;
         let shell = env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-        let status = Command::new(shell)
-            .arg("-i")
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .ok_or("invalid login shell path")?;
+        // As with an SSH shell request, the PTY makes the shell interactive.
+        let mut login_name = OsString::from("-");
+        login_name.push(shell_name);
+        let mut command = Command::new(&shell);
+        command
+            .arg0(login_name)
             .env("MSH_REMOTE_CLIENT", client)
             .env("MSH_REMOTE_SESSION", session)
             .env_remove("MSH_REMOTE_PORT")
             .envs(port.map(|port| ("MSH_REMOTE_PORT", port.to_string())))
-            .env("PATH", path)
-            .status();
+            .env("MSH_REMOTE_BIN", &bin)
+            .env("PATH", path);
+        match shell_name.to_str() {
+            Some("bash") => {
+                // Login profiles can replace PATH. Import session functions that still find the helpers.
+                command
+                    .env(
+                        "BASH_FUNC_msh-copy%%",
+                        "() { command \"$MSH_REMOTE_BIN/msh-copy\" \"$@\"; }",
+                    )
+                    .env(
+                        "BASH_FUNC_msh-paste%%",
+                        "() { command \"$MSH_REMOTE_BIN/msh-paste\" \"$@\"; }",
+                    );
+            }
+            Some("fish") => {
+                command.args(["--init-command", "contains -- \"$MSH_REMOTE_BIN\" $PATH; or set -gx PATH \"$MSH_REMOTE_BIN\" $PATH"]);
+            }
+            _ => {}
+        }
+        let status = command.status();
         if port.is_none() && private_socket(Path::new(&socket), owner) {
             let _ = fs::remove_file(socket);
         }

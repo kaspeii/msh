@@ -94,6 +94,32 @@ fn v05_existing_alias_conflict_leaves_config_untouched() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn v05_include_uses_openssh_rules_for_escaped_apostrophes() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let include = root.join("O'Brien #notes.conf");
+    fs::write(
+        &include,
+        "Host manual.example\n    HostName alternate.example\n",
+    )
+    .unwrap();
+    let content = format!(
+        "Include '{}' # user's config\n",
+        include.to_str().unwrap().replace('\'', "\\'")
+    );
+    fs::write(root.join("config"), &content).unwrap();
+    assert!(effective(root, "manual.example").contains("hostname alternate.example"));
+    ok(root, &["h", "add", "staging", "stage.example", "--no-key"]);
+    ok(root, &["config", "enable"]);
+    assert!(effective(root, "manual.example").contains("hostname alternate.example"));
+    fs::write(include, "Host staging\n    HostName alternate.example\n").unwrap();
+    let conflict = run(root, &["h", "edit", "staging", "--port", "2022"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("already defines host 'staging'"));
+}
+
 #[test]
 fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
     let profile = tempfile::tempdir().unwrap();

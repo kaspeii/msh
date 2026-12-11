@@ -248,21 +248,33 @@ impl Target {
             return require_success(status);
         }
         let fingerprint = expected.fingerprint(HashAlg::Sha256).to_string();
-        if !confirmed_publickey(&diagnostics, &fingerprint) {
+        let key_type = match expected.algorithm() {
+            ssh_key::Algorithm::Ed25519 => "ED25519",
+            ssh_key::Algorithm::Ecdsa { .. } => "ECDSA",
+            ssh_key::Algorithm::Rsa { .. } => "RSA",
+            _ => return Err("unsupported key type for strict authentication testing".into()),
+        };
+        if !confirmed_publickey(&diagnostics, key_type, &fingerprint) {
             return Err("OpenSSH did not confirm authentication with the requested key".into());
         }
         Ok(())
     }
 }
 
-fn confirmed_publickey(log: &str, fingerprint: &str) -> bool {
+fn confirmed_publickey(log: &str, key_type: &str, fingerprint: &str) -> bool {
     let mut accepted_requested = false;
     for line in log.lines() {
         if let Some(entry) = line.strip_prefix("debug1: Server accepts key: ") {
-            let words: Vec<_> = entry.split_ascii_whitespace().collect();
-            accepted_requested = words.windows(2).any(|fields| {
-                matches!(fields[0], "ED25519" | "ECDSA" | "RSA") && fields[1] == fingerprint
-            });
+            let identity = entry.trim_end();
+            let mut fields = identity
+                .strip_suffix(" explicit")
+                .unwrap_or(identity)
+                .split_ascii_whitespace()
+                .rev();
+            // Read from the end: the identity filename can itself contain spaces.
+            accepted_requested = fields.next() == Some(fingerprint)
+                && fields.next() == Some(key_type)
+                && fields.next().is_some();
         }
         if line.starts_with("Authenticated to ") {
             return accepted_requested && line.ends_with(" using \"publickey\".");
@@ -454,7 +466,7 @@ pub(crate) fn known_fingerprints(store: &store::Store, host: &Host) -> Vec<Strin
                 continue;
             }
         };
-        for (_, line) in entries {
+        for line in entries {
             let mut fields = line.split_ascii_whitespace();
             if fields.next().is_some_and(|name| name.starts_with('@')) {
                 eprintln!(
@@ -535,11 +547,12 @@ pub(crate) fn trust_host(
     }
     let previous = store::read_optional(&path)?;
     let text = previous.as_deref().unwrap_or_default();
-    let mut remove = Vec::new();
+    let mut remove = BTreeSet::new();
     let mut hash = paths.hash;
     if previous.is_some() {
-        for (number, line) in known_lines(&path, &destination)? {
-            if text.lines().nth(number - 1) != Some(&line) {
+        let source: BTreeSet<_> = text.lines().collect();
+        for line in known_lines(&path, &destination)? {
+            if !source.contains(line.as_str()) {
                 return Err("known_hosts changed during lookup".into());
             }
             let mut fields = line.split_ascii_whitespace();
@@ -558,12 +571,15 @@ pub(crate) fn trust_host(
                 );
             }
             hash |= first.starts_with("|1|");
-            remove.push(number);
+            remove.insert(line);
         }
     }
     let mut updated = String::new();
-    for (index, line) in text.split_inclusive('\n').enumerate() {
-        if !remove.contains(&(index + 1)) {
+    for line in text.split_inclusive('\n') {
+        let record = line
+            .strip_suffix('\n')
+            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+        if !remove.contains(record) {
             updated.push_str(line);
         }
     }
@@ -671,39 +687,89 @@ fn endpoint(host: &Host) -> String {
     }
 }
 
-fn known_lines(path: &Path, endpoint: &str) -> Result<Vec<(usize, String)>> {
+fn known_lines(path: &Path, endpoint: &str) -> Result<Vec<String>> {
+    // Quiet mode emits known_hosts records without the human-readable line-number headings.
     let output = Command::new("ssh-keygen")
-        .args(["-F", endpoint, "-f"])
+        .args(["-q", "-F", endpoint, "-f"])
         .arg(path)
         .output()?;
-    if !output.status.success() && !(output.status.code() == Some(1) && output.stderr.is_empty()) {
+    if output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !output.status.success() || !output.stderr.is_empty() {
         return Err(format!(
             "known_hosts lookup failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )
         .into());
     }
-    let lines = String::from_utf8(output.stdout)?;
-    let mut entries = Vec::new();
-    let mut number = None;
-    for line in lines.lines() {
-        if let Some(found) = line
-            .strip_prefix("# Host ")
-            .and_then(|line| line.rsplit_once(" found: line "))
-        {
-            let line_number = found
-                .1
-                .split_ascii_whitespace()
-                .next()
-                .ok_or("missing known_hosts line number")?;
-            number = Some(
-                line_number
-                    .parse()
-                    .map_err(|_| "invalid known_hosts line number")?,
-            );
-        } else if let Some(number) = number.take() {
-            entries.push((number, line.to_owned()));
+    parse_known_records(&String::from_utf8(output.stdout)?)
+}
+
+fn parse_known_records(output: &str) -> Result<Vec<String>> {
+    let mut records = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        if matches!(fields.clone().next(), Some("@cert-authority" | "@revoked")) {
+            fields.next();
         }
+        let valid = fields
+            .next()
+            .is_some_and(|host| !host.starts_with(['#', '@']))
+            && fields.next().is_some_and(|algorithm| {
+                ["ssh-", "ecdsa-", "sk-"]
+                    .iter()
+                    .any(|prefix| algorithm.starts_with(prefix))
+            })
+            && fields.next().is_some_and(|key| {
+                key.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            });
+        if !valid {
+            return Err("unexpected record from ssh-keygen -q -F".into());
+        }
+        records.push(line.to_owned());
     }
-    Ok(entries)
+    if records.is_empty() {
+        return Err("ssh-keygen -q -F reported success without any matching records".into());
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_authentication_requires_supported_diagnostics() {
+        let accepted = "debug1: Server accepts key: C:\\Fixture Path\\key ED25519 SHA256:expected explicit\r\n";
+        let success = "Authenticated to fixture ([127.0.0.1]:2222) using \"publickey\".\r\n";
+        let confirm = |log: &str| confirmed_publickey(log, "ED25519", "SHA256:expected");
+        assert!(confirm(&format!("{accepted}{success}")));
+        assert!(!confirm(success));
+        assert!(!confirm(&format!(
+            "{accepted}Authenticated to fixture using \"none\"."
+        )));
+        assert!(!confirm(&format!(
+            "debug1: Server accepts key: /path ED25519 SHA256:expected/key ED25519 SHA256:other explicit\n{success}"
+        )));
+        assert!(!confirm(&format!(
+            "debug1: Server accepts key: /path ED25519 SHA256:expected /key ED25519-CERT SHA256:expected explicit\n{success}"
+        )));
+        assert!(!confirm(&format!(
+            "{accepted}debug1: Server accepts key: /path ED25519 SHA256:other explicit\n{success}"
+        )));
+    }
+
+    #[test]
+    fn quiet_known_hosts_lookup_requires_records() {
+        let record = "@revoked [fixture]:2222 ssh-ed25519 YWJj";
+        assert_eq!(
+            parse_known_records(&format!("{record}\r\n")).unwrap(),
+            [record]
+        );
+        assert!(parse_known_records("").is_err());
+        assert!(parse_known_records("Host fixture found at position 1\n").is_err());
+        assert!(parse_known_records(&format!("# Host fixture found: line 1\n{record}\n")).is_err());
+    }
 }

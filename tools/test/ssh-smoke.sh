@@ -19,9 +19,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-useradd -m -g users -s /bin/sh operator
+useradd -m -g users -s /bin/bash operator
 useradd -m -g users -s /usr/bin/fish deploy
 useradd -m -g users -s /bin/sh guest
+printf '%s\n' 'export MSH_FIXTURE_LOGIN=bash' 'export PATH="$HOME/profile-tools:/usr/bin:/bin"' > /home/operator/.bash_profile
+install -d -o deploy -g users /home/deploy/.config /home/deploy/.config/fish
+printf '%s\n' 'if status is-login' '    set -gx MSH_FIXTURE_LOGIN fish' '    set -gx PATH "$HOME/profile-tools" /usr/bin /bin' 'end' > /home/deploy/.config/fish/config.fish
+chown operator:users /home/operator/.bash_profile
+chown deploy:users /home/deploy/.config/fish/config.fish
 passwd -d guest >/dev/null
 printf '%s\n' 'operator:fixture-password' 'deploy:fixture-password' | chpasswd
 mkdir -p /run/sshd
@@ -202,7 +207,7 @@ if [ "$#" -gt 1 ]; then
         timeout 10 script -qefc 'exec "$MSH_TEST_BIN" k install lab' /dev/null > "$run_dir/choose-key.log" 2>&1 ||
         { cat "$run_dir/choose-key.log" >&2; exit 1; }
     "$msh" h test lab deploy --key lab
-    (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf 'test (id -un) = deploy; and status is-interactive; exit $status\n') |
+    (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'test (id -un) = deploy; and status is-interactive; and status is-login; and test "$MSH_FIXTURE_LOGIN" = fish; and contains -- "$HOME/profile-tools" $PATH; and type -q msh-copy; exit $status') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
             /dev/null > "$run_dir/choose-connect.log" 2>&1 ||
         { cat "$run_dir/choose-connect.log" >&2; exit 1; }
@@ -236,11 +241,12 @@ if [ "$#" -gt 1 ]; then
     fi
     grep -Fq 'For ordinary SSH' "$run_dir/refused.log"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
-    (sleep 1; printf 'y\n'; sleep 1; printf 'exit 0\n') |
+    (sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'shopt -q login_shell && test "$MSH_FIXTURE_LOGIN" = bash && test "${PATH%%:*}" = "$HOME/profile-tools" && type msh-copy >/dev/null; exit $?') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
             /dev/null > "$run_dir/first-connect.log" 2>&1 ||
         { cat "$run_dir/first-connect.log" >&2; exit 1; }
     "$msh" h remote update lab --remote-package "$package"
+    printf 'Bash and Fish login profiles and clipboard commands verified\n'
     "$msh" h remote status lab | grep -q '^msh-remote/'
     cmp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
 

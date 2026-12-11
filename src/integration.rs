@@ -152,16 +152,13 @@ fn inspect_config(
             .trim_start()
             .strip_prefix('=')
             .unwrap_or(value.trim_start());
-        #[cfg(windows)]
-        let value = if directive == "include" {
-            value.replace('\\', "/").into()
-        } else {
-            std::borrow::Cow::Borrowed(value)
-        };
-        #[cfg(windows)]
-        let value = value.as_ref();
-        let words = shell_words::split(value)
-            .map_err(|error| format!("{}:{}: {error}", path.display(), number + 1))?;
+        let words = config_words(value).ok_or_else(|| {
+            format!(
+                "{}:{}: unclosed SSH config quote",
+                path.display(),
+                number + 1
+            )
+        })?;
         match directive.as_str() {
             "host" => {
                 applies = hosts
@@ -247,7 +244,50 @@ fn host_matches<'a>(alias: &str, patterns: impl Iterator<Item = &'a str>) -> boo
     matched
 }
 
+// ssh_config uses OpenSSH's argv splitting rules, including inside single quotes.
+fn config_words(value: &str) -> Option<Vec<String>> {
+    let mut chars = value.chars().peekable();
+    let mut words = Vec::new();
+    loop {
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+        if matches!(chars.peek(), None | Some('#')) {
+            return Some(words);
+        }
+        let mut word = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' | '\t' if quote.is_none() => break,
+                '\'' | '"' if quote.is_none() => quote = Some(c),
+                '\'' | '"' if quote == Some(c) => quote = None,
+                '\\' => {
+                    if let Some(escaped) = chars.next_if(|next| {
+                        matches!(next, '\'' | '"' | '\\') || (*next == ' ' && quote.is_none())
+                    }) {
+                        word.push(escaped);
+                    } else {
+                        word.push(c);
+                    }
+                }
+                _ => word.push(c),
+            }
+        }
+        if quote.is_some() {
+            return None;
+        }
+        words.push(word);
+    }
+}
+
 fn include_paths(pattern: &str) -> Result<Vec<PathBuf>> {
+    #[cfg(unix)]
+    if pattern.contains('\\') {
+        return Err(format!("unsupported escape in SSH Include pattern {pattern:?}").into());
+    }
+    #[cfg(windows)]
+    let normalized = pattern.replace('\\', "/");
+    #[cfg(windows)]
+    let pattern = normalized.as_str();
     if pattern.contains(['%', '$', '[', ']'])
         || (pattern.starts_with('~') && !pattern.starts_with("~/"))
     {
@@ -355,4 +395,24 @@ fn wildcard_matches(pattern: &str, name: &str, ignore_case: bool) -> bool {
         }
     }
     pattern[p..].iter().all(|c| *c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_lexer_handles_ssh_escapes_and_comments() {
+        let value = r#"'/tmp/O\'Brien # config' "literal\backslash" plain#name escaped\ space # user's comment"#;
+        assert_eq!(
+            config_words(value).unwrap(),
+            [
+                "/tmp/O'Brien # config",
+                r"literal\backslash",
+                "plain#name",
+                "escaped space"
+            ]
+        );
+        assert!(config_words("'unclosed").is_none());
+    }
 }

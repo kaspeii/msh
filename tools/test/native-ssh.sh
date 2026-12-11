@@ -5,7 +5,7 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-useradd -m -g users -s /bin/sh fixture
+useradd -m -g users -s /bin/bash fixture
 printf '%s\n' 'fixture:msh-native-fixture' | chpasswd
 mkdir -p /run/sshd
 ssh-keygen -q -t ed25519 -N '' -f "$work/host"
