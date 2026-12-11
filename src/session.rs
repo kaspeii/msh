@@ -259,10 +259,12 @@ pub(crate) fn connect(
             #[cfg(windows)]
             let (endpoint, remote_argument) = {
                 // Win32 OpenSSH cannot request remote stream-local forwarding.
+                // Keep the bridge on server loopback; authenticated requests still share that port.
                 let port = 49152 + u16::from_be_bytes(wire::random()?) % 16384;
                 (format!("127.0.0.1:{port}"), format!(" {port}"))
             };
             #[cfg(not(windows))]
+            // sshd binds this remote path before the helper can inspect the remote environment.
             let (endpoint, remote_argument) = (wire::socket_path(&client, &session), "");
             command.args([
                 "-tt",

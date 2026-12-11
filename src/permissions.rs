@@ -1,6 +1,9 @@
 use crate::{Result, store};
 use std::path::Path;
 
+#[cfg(windows)]
+pub(crate) use platform::current_user_sid;
+
 pub(crate) fn managed(path: &Path, directory: bool, secret: bool) -> Result<()> {
     store::check_type(path, directory)?;
     platform::check(path, Policy::Managed { secret })
@@ -63,7 +66,10 @@ mod platform {
         Foundation::{CloseHandle, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree},
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-            Authorization::{ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW,
+                SE_FILE_OBJECT,
+            },
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
             IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
             TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
@@ -87,7 +93,15 @@ mod platform {
         }
     }
 
-    fn token_user() -> Result<Vec<usize>> {
+    struct UserSid(Vec<usize>);
+
+    impl UserSid {
+        fn as_ptr(&self) -> PSID {
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn token_user() -> Result<UserSid> {
         let mut token = Token(ptr::null_mut());
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token.0) } == 0 {
             return Err(io::Error::last_os_error().into());
@@ -110,7 +124,26 @@ mod platform {
         {
             return Err(io::Error::last_os_error().into());
         }
-        Ok(data)
+        Ok(UserSid(data))
+    }
+
+    pub(crate) fn current_user_sid() -> Result<String> {
+        let user = token_user()?;
+        let mut text = ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(user.as_ptr(), &mut text) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _owned = Descriptor(text.cast());
+        // ConvertSidToStringSidW returns a null-terminated UTF-16 string.
+        let mut length = 0;
+        unsafe {
+            while *text.add(length) != 0 {
+                length += 1;
+            }
+            Ok(String::from_utf16(std::slice::from_raw_parts(
+                text, length,
+            ))?)
+        }
     }
 
     fn trusted(sid: PSID, user: PSID, installer: PSID) -> bool {
@@ -134,7 +167,7 @@ mod platform {
             return Err(io::Error::last_os_error().into());
         }
         let data = token_user()?;
-        let user = unsafe { (*data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let user = data.as_ptr();
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut descriptor = Descriptor(ptr::null_mut());
         let mut owner = ptr::null_mut();

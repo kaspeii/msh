@@ -94,6 +94,29 @@ fn v05_existing_alias_conflict_leaves_config_untouched() {
     );
 }
 
+#[test]
+fn v05_generated_include_handles_literal_percent_and_glob_characters() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path().join("ssh %d [fixture]");
+    fs::create_dir(&root).unwrap();
+    let config = root.join("config");
+    let original = "# User config\r\nHost *\r\n    User fallback\r\n";
+    fs::write(&config, original).unwrap();
+    ok(&root, &["h", "add", "staging", "stage.example", "--no-key"]);
+    ok(&root, &["config", "enable"]);
+    let generated = fs::read_to_string(&config).unwrap();
+    assert!(generated.contains("ssh [%%]d [[]fixture[]]"));
+    assert!(effective(&root, "staging").contains("hostname stage.example"));
+
+    // Simulate the marker block previously emitted without literal glob encoding.
+    let legacy = generated.replace("ssh [%%]d [[]fixture[]]", "ssh %d [fixture]");
+    fs::write(&config, legacy).unwrap();
+    ok(&root, &["config", "enable"]);
+    assert_eq!(fs::read_to_string(&config).unwrap(), generated);
+    ok(&root, &["config", "disable"]);
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+}
+
 #[cfg(unix)]
 #[test]
 fn v05_include_uses_openssh_rules_for_escaped_apostrophes() {

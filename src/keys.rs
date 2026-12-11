@@ -257,19 +257,7 @@ pub(crate) fn protect_staging(path: &Path) -> Result<()> {
 pub(crate) fn protect_staging(path: &Path) -> Result<()> {
     let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?)
         .join("System32");
-    let identity = Command::new(system.join("whoami.exe"))
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()?;
-    let record = String::from_utf8_lossy(&identity.stdout);
-    let sid = record
-        .trim()
-        .rsplit_once(',')
-        .map(|(_, sid)| sid.trim_matches('"'))
-        .filter(|sid| {
-            sid.starts_with("S-1-") && sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        })
-        .filter(|_| identity.status.success())
-        .ok_or("could not determine the current Windows user SID")?;
+    let sid = permissions::current_user_sid()?;
     let status = Command::new(system.join("icacls.exe"))
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])

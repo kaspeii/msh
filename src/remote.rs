@@ -21,8 +21,10 @@ if [ "$1" = write ]; then
     [ ! -L "$dir/.msh-authorized-keys.lock" ]
     exec 3>"$dir/.msh-authorized-keys.lock"
     flock -x -w 10 3
+    work=$(mktemp -d "$dir/.msh-authorized-keys.XXXXXXXX")
+else
+    work=$(mktemp -d)
 fi
-work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if [ -e "$file" ]; then
     [ -f "$file" ] && [ ! -L "$file" ]
@@ -46,8 +48,7 @@ case "$action" in
 esac
 case "$length" in ''|*[!0-9]*) exit 1 ;; esac
 [ "$length" -le 4194304 ]
-pending=$(mktemp "$dir/.msh-authorized-keys.XXXXXXXX")
-trap 'rm -rf -- "$work"; rm -f -- "$pending"' EXIT
+pending=$work/replacement
 head -c "$length" > "$pending"
 [ "$(wc -c < "$pending")" -eq "$length" ]
 head -c 1 > "$work/extra"
@@ -241,7 +242,13 @@ mod tests {
                 .spawn()
                 .unwrap();
             process.stdin.take().unwrap().write_all(payload).unwrap();
-            process.wait().unwrap().success()
+            let success = process.wait().unwrap().success();
+            assert!(!fs::read_dir(&directory).unwrap().any(|entry| {
+                let name = entry.unwrap().file_name();
+                let name = name.to_string_lossy();
+                name != ".msh-authorized-keys.lock" && name.starts_with(".msh-authorized-keys.")
+            }));
+            success
         };
         assert!(!run(b"replace 10\nshort"));
         assert_eq!(fs::read(&authorization).unwrap(), original);

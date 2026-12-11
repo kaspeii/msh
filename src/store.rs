@@ -233,6 +233,7 @@ impl Store {
     }
 
     fn check_active_config_conflicts(&self, state: &State) -> Result<()> {
+        // A detached state has no effect on user aliases. Enabling integration checks it separately.
         if let Some(directory) = &self.ssh_directory {
             let path = directory.join("config");
             let config = read_optional(&path)?.unwrap_or_default();

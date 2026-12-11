@@ -331,6 +331,8 @@ fn global_known_hosts() -> Option<[PathBuf; 2]> {
 }
 
 fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHosts> {
+    // Trust updates must use the destination and file selected by the user's SSH config.
+    // This is a network command; OpenSSH may evaluate Match exec while resolving its options.
     let directory = store.ssh_dir()?;
     let primary = directory.join("known_hosts");
     let secondary = directory.join("known_hosts2");

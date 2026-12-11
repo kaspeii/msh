@@ -1,5 +1,5 @@
 use crate::{Result, model::State};
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -26,14 +26,14 @@ pub(crate) fn render(state: &State, root: &Path) -> Result<String> {
             for name in keys {
                 let kind = state.require_key(name)?;
                 let path = kind.private_file(&root.join("keys").join(name));
-                writeln!(result, "    IdentityFile {}", quote_path(&path, true)?)?;
+                writeln!(result, "    IdentityFile {}", quoted_option(&path)?)?;
             }
         }
     }
     Ok(result)
 }
 
-fn quote_path(path: &Path, expand_percent: bool) -> Result<String> {
+fn ssh_path(path: &Path) -> Result<Cow<'_, str>> {
     let text = path
         .to_str()
         .ok_or("OpenSSH path is not representable as UTF-8")?;
@@ -41,23 +41,36 @@ fn quote_path(path: &Path, expand_percent: bool) -> Result<String> {
         return Err(format!("unsupported characters in OpenSSH path {}", path.display()).into());
     }
     #[cfg(windows)]
-    let text = text.replace('\\', "/");
+    let text = Cow::Owned(text.replace('\\', "/"));
     #[cfg(not(windows))]
-    let text = text.replace('\\', "\\\\");
-    let text = if expand_percent {
-        text.replace('%', "%%")
-    } else {
-        text
-    };
-    Ok(format!("\"{text}\""))
+    let text = Cow::Borrowed(text);
+    Ok(text)
+}
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\"))
 }
 
 pub(crate) fn include_line(fragment: &Path) -> Result<String> {
-    Ok(format!("Include {}", quote_path(fragment, false)?))
+    let path = ssh_path(fragment)?;
+    let mut pattern = String::new();
+    for ch in path.chars() {
+        match ch {
+            // Both the legacy glob [%%] and the expanded glob [%] match one percent.
+            '%' => pattern.push_str("[%%]"),
+            '*' => pattern.push_str("[*]"),
+            '?' => pattern.push_str("[?]"),
+            '[' => pattern.push_str("[[]"),
+            ']' => pattern.push_str("[]]"),
+            '\\' => pattern.push_str("\\\\"),
+            _ => pattern.push(ch),
+        }
+    }
+    Ok(format!("Include {}", quote(&pattern)))
 }
 
 pub(crate) fn quoted_option(path: &Path) -> Result<String> {
-    quote_path(path, true)
+    Ok(quote(&ssh_path(path)?.replace('%', "%%")))
 }
 
 fn owned_range(text: &str) -> Result<Option<std::ops::Range<usize>>> {
@@ -85,9 +98,17 @@ pub(crate) fn altered(text: &str, fragment: &Path, enabled: bool) -> Result<Stri
     let range = owned_range(text)?;
     let mut outside = text.to_owned();
     if let Some(ref range) = range {
-        let contents: Vec<_> = text[range.clone()].lines().collect();
-        if contents.len() != 3 || contents[1] != include_line(fragment)? {
+        let contents = &text[range.clone()];
+        let lines: Vec<_> = contents.lines().collect();
+        let include = include_line(fragment)?;
+        let legacy = format!("Include {}", quote(&ssh_path(fragment)?));
+        if lines.len() != 3 || (lines[1] != include && lines[1] != legacy) {
             return Err("msh section has been modified in the SSH config".into());
+        }
+        if enabled {
+            let start = range.start + contents.find('\n').ok_or("missing msh Include line")? + 1;
+            outside.replace_range(start..start + lines[1].len(), &include);
+            return Ok(outside);
         }
         outside.replace_range(range.clone(), "");
     }
@@ -98,7 +119,7 @@ pub(crate) fn altered(text: &str, fragment: &Path, enabled: bool) -> Result<Stri
             "{START}{newline}{include}{newline}{END}{newline}{outside}"
         ));
     }
-    Ok(if enabled { text.to_owned() } else { outside })
+    Ok(outside)
 }
 
 pub(crate) fn enabled(text: &str) -> Result<bool> {

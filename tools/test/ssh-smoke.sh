@@ -250,7 +250,21 @@ if [ "$#" -gt 1 ]; then
     "$msh" h remote status lab | grep -q '^msh-remote/'
     cmp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
 
+    server_pairs=/home/operator/.msh-remote/clients
+    pair_file=$(find "$server_pairs" -maxdepth 1 -type f -print -quit)
+    test -n "$pair_file"
+    first_pair=${pair_file##*/}
+    stale="/tmp/msh-$first_pair-00000000000000000000000000000000.sock"
+    other="/tmp/msh-$first_pair-ffffffffffffffffffffffffffffffff.sock"
+    runuser -u operator -- python3 -c \
+        'import os, socket, sys; os.umask(0o177); s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close(); open(sys.argv[2], "x").close()' \
+        "$stale" "$other"
+    test -S "$stale"
     xvfb-run -a sh /msh-test/clipboard-smoke.sh
+    test ! -e "$stale"
+    test -f "$other"
+    rm -- "$other"
+    printf 'Next connection removed a stale socket and preserved a non-socket file\n'
 
     second_profile="$run_dir/second-client"
     mkdir -m 700 "$second_profile"
@@ -260,7 +274,6 @@ if [ "$#" -gt 1 ]; then
     second_msh k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
     second_msh h add lab 127.0.0.1 operator 2222 --key bootstrap
     second_msh h remote install lab --remote-package "$package"
-    server_pairs=/home/operator/.msh-remote/clients
     test "$(find "$server_pairs" -maxdepth 1 -type f | wc -l)" -eq 2
     timeout 30 xvfb-run -a python3 /msh-test/session-crash-smoke.py "$msh" "$MSH_SSH_DIR" "$second_profile"
     second_msh h rm lab --yes
