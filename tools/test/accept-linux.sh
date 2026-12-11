@@ -15,7 +15,7 @@ case "$mode" in x11|wayland|both) ;; *) exit 2 ;; esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 tar -xzf "$archive" -C "$work"
-msh="$work/msh-linux-x86_64/msh"
+msh="$work/msh"
 export MSH_SSH_DIR="$work/ssh profile"
 mkdir "$MSH_SSH_DIR"
 

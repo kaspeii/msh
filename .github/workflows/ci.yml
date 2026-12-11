@@ -1,0 +1,71 @@
+name: Build and test
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --all-targets
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose -f compose.test.yml build test
+      - run: docker compose -f compose.test.yml run --rm --no-deps -T test sh /msh-test/cargo.sh check
+      - run: docker compose -f compose.test.yml run --rm --no-deps -T test sh /msh-test/release.sh
+      - name: Verify release assets
+        id: assets
+        run: |
+          cd "dist/$(cat dist/CURRENT)"
+          sha256sum -c SHA256SUMS
+          echo "dir=${PWD}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: msh-release
+          path: ${{ steps.assets.outputs.dir }}
+          if-no-files-found: error
+  audit:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 tools/audit-release.py
+      - name: Match release tag to package version
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          with open("Cargo.toml", "rb") as source:
+              version = tomllib.load(source)["package"]["version"]
+          if os.environ["GITHUB_REF_NAME"] != "v" + version:
+              raise SystemExit("Tag must match Cargo.toml version")
+          PY
+  release:
+    needs: [windows, linux, audit]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: msh-release
+          path: assets
+      - name: Create draft GitHub Release
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes msh-linux-x86_64.tar.gz msh-windows-x86_64.zip SHA256SUMS

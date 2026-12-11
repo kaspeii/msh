@@ -1,0 +1,13 @@
+{
+    "version": "@VERSION@",
+    "description": "SSH host and key manager with clipboard support",
+    "homepage": "https://github.com/@REPOSITORY@",
+    "license": "@LICENSE@",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/@REPOSITORY@/releases/download/v@VERSION@/msh-windows-x86_64.zip",
+            "hash": "@WINDOWS_SHA256@"
+        }
+    },
+    "bin": "msh.exe"
+}

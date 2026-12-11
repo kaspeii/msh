@@ -18,9 +18,8 @@ function Invoke-Msh {
 }
 
 try {
-    & tar -xzf $Archive -C $work
-    if ($LASTEXITCODE -ne 0) { throw 'Could not extract the release archive' }
-    $mshPath = Join-Path $work 'msh-windows-x86_64/msh.exe'
+    Expand-Archive -LiteralPath $Archive -DestinationPath $work
+    $mshPath = Join-Path $work 'msh.exe'
     $env:MSH_SSH_DIR = Join-Path $work 'ssh профиль'
     $env:MSH_STATE_DIR = Join-Path $env:MSH_SSH_DIR 'msh'
     $null = New-Item -ItemType Directory -Path $env:MSH_SSH_DIR

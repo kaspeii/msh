@@ -4,7 +4,36 @@
 
 ## Установка
 
-Файл `dist/CURRENT` содержит имя каталога актуального комплекта внутри [dist](dist). Из этого комплекта распакуйте архив для Windows x64 или Linux x86‑64 в свой каталог программ и добавьте его в PATH. Держите `msh-remote-linux-x86_64` рядом с `msh` или `msh.exe`. Клиент передаёт этот файл на Linux-сервер только при установке удалённого компонента.
+Откройте **Releases** в репозитории проекта и скачайте архив своей платформы и `SHA256SUMS` из одного релиза. Linux x86‑64 поставляется как `msh-linux-x86_64.tar.gz`, Windows x64 — как `msh-windows-x86_64.zip`. В каждом архиве один клиент. В него встроен Linux x86‑64 помощник, который клиент передаёт серверу при установке или обновлении.
+
+Для приватного репозитория выполните `gh auth login` под учётной записью с доступом на чтение. В примерах замените `OWNER/REPO` и `v0.1.0` именем репозитория и тегом опубликованного релиза. Выполняйте команды в пустом каталоге загрузки. Если скачали файлы в браузере, начните с проверки суммы. [Справка GitHub CLI](https://cli.github.com/manual/gh_release_download)
+
+**Linux x86‑64**
+
+```bash
+gh release download v0.1.0 --repo OWNER/REPO -p msh-linux-x86_64.tar.gz -p SHA256SUMS
+(
+  set -eu
+  grep -E '^[0-9a-f]{64}  msh-linux-x86_64\.tar\.gz$' SHA256SUMS | sha256sum -c -
+  tar -xzf msh-linux-x86_64.tar.gz msh
+  install -Dm755 msh "$HOME/.local/bin/msh"
+)
+```
+
+Добавьте `~/.local/bin` в PATH вашей оболочки. Релиз собирается на Debian 12 с glibc.
+
+**Windows x64, PowerShell**
+
+```powershell
+gh release download v0.1.0 --repo OWNER/REPO -p msh-windows-x86_64.zip -p SHA256SUMS
+$archive = 'msh-windows-x86_64.zip'
+$entry = @(Get-Content SHA256SUMS | Where-Object { $_ -cmatch '^[0-9a-f]{64}  msh-windows-x86_64\.zip$' })
+if ($entry.Count -ne 1 -or (Get-FileHash $archive).Hash -ne $entry[0].Substring(0,64)) { throw 'SHA-256 mismatch' }
+$bin = Join-Path $env:LOCALAPPDATA 'Programs/msh'
+Expand-Archive -LiteralPath $archive -DestinationPath $bin -Force
+```
+
+Добавьте `%LOCALAPPDATA%\Programs\msh` в пользовательскую переменную PATH, откройте новый терминал и проверьте `msh --version`. Для обновления замените исполняемый файл проверенной версией. Каталоги состояния и ключей остаются в профиле пользователя.
 
 Клиенту нужен OpenSSH с утилитами `ssh`, `ssh-keygen` и `ssh-keyscan`. Для установки и отзыва ключей на Linux используется стандартный пользовательский `~/.ssh/authorized_keys` и обычные утилиты Linux, включая `flock`. Для системного буфера Linux нужны `timeout` из GNU coreutils, `setsid` из util-linux и `xclip` для X11 или `wl-copy` и `wl-paste` для Wayland. При запуске `msh connect` проверяет наличие утилит для выбранного режима. На Windows используется системный буфер обмена.
 
@@ -79,13 +108,20 @@ msh h remote remove production operator
 
 ## Автодополнение
 
+Для постоянной настройки Bash добавьте строку в `~/.bashrc` и перечитайте файл в интерактивной оболочке.
+
 ```bash
 source <(msh completion bash)
 ```
 
+Для Fish сохраните определение в пользовательском каталоге автодополнений. Повторите после обновления клиента.
+
 ```fish
-msh completion fish | source
+mkdir -p "$__fish_config_dir/completions"
+msh completion fish > "$__fish_config_dir/completions/msh.fish"
 ```
+
+Для PowerShell 7 откройте файл `$PROFILE.CurrentUserAllHosts` (при необходимости создайте его вместе с родительским каталогом). Добавьте строку и откройте новый сеанс.
 
 ```powershell
 . ([scriptblock]::Create((msh completion powershell | Out-String)))
@@ -111,7 +147,15 @@ docker compose -p msh-test -f compose.test.yml run --rm --no-deps -T test sh /ms
 docker compose -p msh-test -f compose.test.yml run --rm --no-deps -T test sh /msh-test/release.sh
 ```
 
-Проверки запускаются без внешней сети. Архивы и файл контрольных сумм появляются вместе в каталоге комплекта, указанном в `dist/CURRENT`. Журнал, результаты контейнерной проверки и статус совместной нативной приёмки ведутся в [PLAN.md](PLAN.md).
+Проверки запускаются без внешней сети. Архивы и файл контрольных сумм появляются вместе в каталоге комплекта, указанном в `dist/CURRENT`.
+
+### Подготовка GitHub Release
+
+В полном клоне выполните `python tools/audit-release.py` перед первой отправкой и перед релизом. Нужны Git, Python 3 и Docker. Утилита проверяет рабочие файлы, индекс и историю всех локальных ссылок. Gitleaks ищет известные форматы секретов, дополнительная проверка отмечает пути SSH-профилей, бинарники и публичные IPv4 в директивах HostName. Результаты содержат расположения для ручного разбора. Изменение текущего файла само по себе сохраняет прежнюю версию в истории.
+
+CI запускает нативные тесты Windows и контейнерный Linux-прогон, затем проверяет локальные архивы. После согласованной отправки тега вида `v0.1.0`, совпадающего с версией Cargo, workflow дополнительно проверяет историю и создаёт **черновик** релиза с тремя файлами. Публикацию подтверждает владелец на странице Releases. При локальной разработке для передачи отдельно собранного помощника доступен `--remote-package PATH`.
+
+Шаблоны [AUR](packaging/aur/PKGBUILD.in) и [Scoop](packaging/scoop/msh.json.in) предназначены для будущей отдельной публикации. Подставьте имя репозитория, версию без `v`, согласованную лицензию и соответствующую сумму из опубликованного `SHA256SUMS`. Сохраните как `PKGBUILD` и `msh.json`. Для AUR сформируйте `.SRCINFO` командой `makepkg --printsrcinfo > .SRCINFO`. Для общедоступных пакетов потребуются общедоступные URL архивов. Установка клиента через пакет также сохраняет данные в пользовательском SSH-профиле.
 
 ## Совместная проверка на Windows
 
@@ -124,7 +168,7 @@ docker compose -p msh-test -f compose.test.yml --profile native run --rm --no-de
 В другом терминале PowerShell 7 запустите [сценарий приёмки](tools/test/accept-windows.ps1) с отпечатком из вывода. Сценарий создаёт отдельный профиль в `LocalApplicationData` по пути с пробелами и кириллицей. Он проверяет сохранение существующего синтетического алиаса и ключа, отказ при доступном на запись конфиге, отказ для пути через junction, системный OpenSSH и буфер обмена. Оба сценария приёмки отключают SSH-агент и задают синтетические ключи. Следуйте подсказкам для двух SSH-сеансов. Проверку можно повторить из обычной учётной записи Windows без повышения прав.
 
 ```powershell
-.\tools\test\accept-windows.ps1 -Archive ".\dist\$(Get-Content .\dist\CURRENT)\msh-windows-x86_64.tar.gz" -ServerFingerprint 'SHA256:...'
+.\tools\test\accept-windows.ps1 -Archive ".\dist\$(Get-Content .\dist\CURRENT)\msh-windows-x86_64.zip" -ServerFingerprint 'SHA256:...'
 ```
 
 Остановка сервера через Ctrl+C удаляет одноразовый контейнер. Windows-сценарий выводит путь созданного профиля для просмотра результатов.

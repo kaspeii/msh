@@ -1,4 +1,7 @@
 /target/
 /dist/
+**/target/
+/.ssh/
+/.msh-remote/
 /PLAN.md
 /AGENTS.md

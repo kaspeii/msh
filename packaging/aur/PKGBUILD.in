@@ -1,0 +1,17 @@
+pkgname=msh-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='SSH host and key manager with clipboard support'
+arch=('x86_64')
+url='https://github.com/@REPOSITORY@'
+license=('@LICENSE@')
+depends=('glibc' 'openssh' 'coreutils' 'util-linux')
+optdepends=('xclip: X11 clipboard' 'wl-clipboard: Wayland clipboard')
+provides=("msh=$pkgver")
+conflicts=('msh')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/msh-linux-x86_64.tar.gz")
+sha256sums=('@LINUX_SHA256@')
+
+package() {
+    install -Dm755 "$srcdir/msh" "$pkgdir/usr/bin/msh"
+}

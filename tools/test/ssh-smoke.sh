@@ -245,7 +245,7 @@ if [ "$#" -gt 1 ]; then
     grep -Fq 'For ordinary SSH' "$run_dir/refused.log"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
     (sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'shopt -q login_shell && test "$MSH_FIXTURE_LOGIN" = bash && test "${PATH%%:*}" = "$HOME/profile-tools" && type msh-copy >/dev/null; exit $?') |
-        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab' \
             /dev/null > "$run_dir/first-connect.log" 2>&1 ||
         { cat "$run_dir/first-connect.log" >&2; exit 1; }
     "$msh" h remote update lab --remote-package "$package"

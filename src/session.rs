@@ -165,21 +165,32 @@ fn lifecycle_command(action: &str) -> String {
     format!("sh -c {} msh-remote {action}", quote(INSTALL))
 }
 
-fn package_path(requested: Option<&Path>) -> Result<PathBuf> {
-    let path = if let Some(path) = requested {
-        path.to_owned()
-    } else {
-        std::env::current_exe()?.with_file_name("msh-remote-linux-x86_64")
-    };
-    if store::metadata(&path)?.is_none() {
-        return Err(format!(
-            "Linux msh-remote package not found at {}; use a release bundle or --remote-package",
-            path.display()
-        )
-        .into());
+fn remote_binary(requested: Option<&Path>) -> Result<std::borrow::Cow<'static, [u8]>> {
+    #[cfg(feature = "embedded-remote")]
+    if requested.is_none() {
+        return Ok(std::borrow::Cow::Borrowed(include_bytes!(env!(
+            "MSH_REMOTE_BINARY"
+        ))));
     }
-    store::check_type(&path, false)?;
-    Ok(path)
+    let sidecar;
+    let path = match requested {
+        Some(path) => path,
+        None => {
+            sidecar = std::env::current_exe()?.with_file_name("msh-remote-linux-x86_64");
+            if store::metadata(&sidecar)?.is_none() {
+                return Err(
+                    "development build requires --remote-package or a release client".into(),
+                );
+            }
+            &sidecar
+        }
+    };
+    store::check_type(path, false)?;
+    let mut binary = Vec::new();
+    std::fs::File::open(path)?
+        .take(33_554_433)
+        .read_to_end(&mut binary)?;
+    Ok(std::borrow::Cow::Owned(binary))
 }
 
 pub(crate) fn pairing_id(hostname: &str, port: u16, user: &str) -> String {
@@ -208,11 +219,7 @@ fn read_pairing(store: &Store, target: &Target) -> Result<Option<[u8; 32]>> {
 }
 
 fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<()> {
-    let path = package_path(package)?;
-    let mut binary = Vec::new();
-    std::fs::File::open(path)?
-        .take(33_554_433)
-        .read_to_end(&mut binary)?;
+    let binary = remote_binary(package)?;
     if binary.len() > 33_554_432
         || binary.get(..6) != Some(b"\x7fELF\x02\x01")
         || binary.get(18..20) != Some(&[62, 0])

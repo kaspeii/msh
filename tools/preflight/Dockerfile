@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         gcc-mingw-w64-x86-64-posix \
+        python3 \
         openssh-client \
         openssh-server \
         util-linux \
