@@ -108,6 +108,9 @@ if [ "$#" -gt 0 ]; then
     "$msh" h test lab --key lab
     installed=$("$msh" k pub lab)
     test "$("$msh" u keys lab | grep -Fx "$installed" | wc -l)" -eq 1
+    "$msh" u bind lab operator bootstrap
+    sed '/IdentityFile/d' "$MSH_SSH_DIR/config" > "$run_dir/without-global-key"
+    cp "$run_dir/without-global-key" "$MSH_SSH_DIR/config"
     "$msh" config enable
     "$msh" config disable
     "$msh" h test lab --key lab
@@ -141,11 +144,7 @@ if [ "$#" -gt 0 ]; then
     grep -Fq 'use OpenSSH to manage server trust' "$run_dir/incompatible.log"
     cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-after-trust"
     test ! -e "$run_dir/proxy-ran"
-    if "$msh" h show lab > "$run_dir/incompatible-show.log" 2>&1; then
-        echo 'An incompatible OpenSSH configuration was not reported by host show' >&2
-        exit 1
-    fi
-    grep -Fq 'use OpenSSH to manage server trust' "$run_dir/incompatible-show.log"
+    "$msh" h show lab | grep -Fq "$old_host_key"
     printf 'Host lab\n    HostKeyAlias none\n' > "$run_dir/conflict"
     cat "$run_dir/client-original" >> "$run_dir/conflict"
     cp "$run_dir/conflict" "$MSH_SSH_DIR/config"
@@ -156,6 +155,17 @@ if [ "$#" -gt 0 ]; then
     grep -Fq 'hostkeyalias' "$run_dir/alias.log"
     cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-after-trust"
     cp "$run_dir/client-original" "$MSH_SSH_DIR/config"
+    printf 'Host *\n    HashKnownHosts yes\n    CheckHostIP yes\n    VerifyHostKeyDNS ask\n    CanonicalizeHostname yes\n' >> "$MSH_SSH_DIR/config"
+    unrelated="unrelated.example $(cat "$run_dir/host.pub")"
+    printf '%s\n' "$unrelated" >> "$MSH_SSH_DIR/known_hosts"
+    "$msh" h trust lab --fingerprint "$old_host_key" --yes
+    grep -q '^|1|' "$MSH_SSH_DIR/known_hosts"
+    grep -Fxq "$unrelated" "$MSH_SSH_DIR/known_hosts"
+    if grep -Fq '[127.0.0.1]:2222' "$MSH_SSH_DIR/known_hosts"; then
+        echo 'A hashed update exposed the endpoint' >&2
+        exit 1
+    fi
+    "$msh" h show lab | grep -Fq "$old_host_key"
     printf 'msh remote checks: install, repeat, revoke, strict identity and host fingerprint passed\n'
     "$msh" h add password 127.0.0.1 deploy 2222 --no-passphrase
     export MSH_TEST_BIN="$msh"
@@ -236,6 +246,21 @@ if [ "$#" -gt 1 ]; then
 
     xvfb-run -a sh /msh-test/clipboard-smoke.sh
 
+    second_profile="$run_dir/second-client"
+    mkdir -m 700 "$second_profile"
+    cp "$MSH_SSH_DIR/known_hosts" "$second_profile/known_hosts"
+    printf 'Host *\n    StrictHostKeyChecking yes\n' > "$second_profile/config"
+    second_msh() { MSH_SSH_DIR="$second_profile" "$msh" "$@"; }
+    second_msh k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
+    second_msh h add lab 127.0.0.1 operator 2222 --key bootstrap
+    second_msh h remote install lab --remote-package "$package"
+    server_pairs=/home/operator/.msh-remote/clients
+    test "$(find "$server_pairs" -maxdepth 1 -type f | wc -l)" -eq 2
+    timeout 30 xvfb-run -a python3 /msh-test/session-crash-smoke.py "$msh" "$MSH_SSH_DIR" "$second_profile"
+    second_msh h rm lab --yes
+    test -z "$(find "$second_profile/msh/pairings" -maxdepth 1 -type f -print -quit)"
+    test "$(find "$server_pairs" -maxdepth 1 -type f | wc -l)" -eq 2
+
     wayland_runtime=$(mktemp -d)
     chown operator:users "$wayland_runtime"
     runuser -u operator -- env XDG_RUNTIME_DIR="$wayland_runtime" WLR_BACKENDS=headless \
@@ -257,6 +282,7 @@ if [ "$#" -gt 1 ]; then
     sh /msh-test/disconnect-smoke.sh
 
     "$msh" h remote remove lab --yes
+    test ! -d "$server_pairs"
     "$msh" h remote remove lab --yes
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
     cmp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
@@ -293,6 +319,8 @@ if [ "$#" -gt 0 ]; then
     grep -Fq 'REMOTE HOST IDENTIFICATION HAS CHANGED' "$run_dir/changed.log"
     replacement=$(ssh-keygen -lf "$run_dir/replacement-host.pub" | awk '{print $2}')
     "$msh" h trust lab --fingerprint "$replacement" --yes
+    test "$(grep -c '^|1|' "$MSH_SSH_DIR/known_hosts")" -eq 1
+    grep -Fxq "$unrelated" "$MSH_SSH_DIR/known_hosts"
     "$msh" h test lab --key bootstrap
     printf 'Native OpenSSH scp/sftp and verified server key rotation passed\n'
 fi

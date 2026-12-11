@@ -93,3 +93,90 @@ fn v05_existing_alias_conflict_leaves_config_untouched() {
         original
     );
 }
+
+#[test]
+fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let snippets = root.join("ssh snippets");
+    fs::create_dir(&snippets).unwrap();
+    let original = format!(
+        "Include \"{}\"\nHost *\n    User fallback\n",
+        snippets.join("*.conf").display()
+    );
+    fs::write(root.join("config"), &original).unwrap();
+    let nested = snippets.join("targets.list");
+    fs::write(
+        snippets.join("level.conf"),
+        format!("Include \"{}\"\n", nested.display()),
+    )
+    .unwrap();
+    fs::write(
+        &nested,
+        "Host github.com\n    HostName ssh.github.com\n    IdentityFile ~/.ssh/github_key\nMatch originalhost staging\n    ProxyJump isolated-jump\n",
+    ).unwrap();
+    ok(
+        root,
+        &["h", "add", "staging", "stage.example", "--no-passphrase"],
+    );
+    let github_before = effective(root, "github.com");
+    ok(root, &["config", "enable"]);
+    let enabled = fs::read(root.join("config")).unwrap();
+    assert_eq!(effective(root, "github.com"), github_before);
+    let staging = effective(root, "staging");
+    assert!(staging.contains("proxyjump isolated-jump"));
+    assert!(staging.contains("/keys/staging/id_ed25519"));
+    assert!(!staging.contains("github_key"));
+
+    fs::write(
+        &nested,
+        "Host STAGING\n    HostName managed-elsewhere.example\n",
+    )
+    .unwrap();
+    let state = fs::read(root.join("msh/state.toml")).unwrap();
+    let conflict = run(root, &["h", "edit", "staging", "--port", "2022"]);
+    assert!(!conflict.status.success());
+    let diagnostic = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        diagnostic.contains("targets.list")
+            && diagnostic.contains("already defines host 'staging'")
+    );
+    assert_eq!(fs::read(root.join("msh/state.toml")).unwrap(), state);
+    assert_eq!(fs::read(root.join("config")).unwrap(), enabled);
+
+    ok(root, &["config", "disable"]);
+    assert_eq!(fs::read_to_string(root.join("config")).unwrap(), original);
+    fs::write(&nested, "Host *\n    IdentityFile ~/.ssh/extra\n").unwrap();
+    let conflict = run(root, &["config", "enable"]);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("adds an identity"));
+    assert_eq!(fs::read_to_string(root.join("config")).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn v06_host_show_is_local_and_warns_when_a_source_is_unreadable() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let marker = root.join("match-executed");
+    fs::write(
+        root.join("config"),
+        format!(
+            "Match exec \"touch {}\"\n    ServerAliveInterval 15\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    ok(root, &["h", "add", "staging", "stage.example", "--no-key"]);
+    effective(root, "staging");
+    assert!(marker.is_file());
+    fs::remove_file(&marker).unwrap();
+    std::os::unix::fs::symlink(root.join("config"), root.join("known_hosts")).unwrap();
+
+    let show = run(root, &["h", "show", "staging"]);
+    assert!(show.status.success());
+    assert!(String::from_utf8_lossy(&show.stdout).contains("Hostname: stage.example"));
+    assert!(String::from_utf8_lossy(&show.stderr).contains("could not read fingerprints"));
+    ok(root, &["config", "enable"]);
+    assert!(!marker.exists());
+}

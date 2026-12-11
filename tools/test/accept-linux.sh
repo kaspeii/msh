@@ -19,17 +19,20 @@ msh="$work/msh-linux-x86_64/msh"
 export MSH_SSH_DIR="$work/ssh profile"
 mkdir "$MSH_SSH_DIR"
 
+config="$MSH_SSH_DIR/config"
+printf 'Host *\n    UserKnownHostsFile "%s/known_hosts"\n    StrictHostKeyChecking yes\n    HashKnownHosts yes\n    IdentityAgent none\n    IdentitiesOnly yes\n' \
+    "$MSH_SSH_DIR" > "$config"
 "$msh" h add native 127.0.0.1 fixture 32222 --no-passphrase
 "$msh" h trust native --fingerprint "$fingerprint" --yes
+grep -q '^|1|' "$MSH_SSH_DIR/known_hosts"
+"$msh" h show native | grep -Fq "$fingerprint"
 printf 'When asked for the disposable account password, enter msh-native-fixture.\n'
 "$msh" k install native
 "$msh" h test native --key native
 key="$MSH_SSH_DIR/msh/keys/native/id_ed25519"
 test "$(stat -c '%a:%u' "$key")" = "600:$(id -u)"
 
-config="$MSH_SSH_DIR/config"
-printf 'Host *\n    UserKnownHostsFile "%s/known_hosts"\n    StrictHostKeyChecking yes\n' \
-    "$MSH_SSH_DIR" > "$config"
+cp "$config" "$work/config-before"
 "$msh" config enable
 test "$(ssh -F "$config" -T native id -un)" = fixture
 printf 'msh-native-transfer' > "$work/upload"
@@ -37,6 +40,7 @@ scp -q -B -F "$config" "$work/upload" native:upload.txt
 printf 'get upload.txt %s/download\n' "$work" | sftp -q -b - -F "$config" native
 cmp "$work/upload" "$work/download"
 "$msh" config disable
+cmp "$work/config-before" "$config"
 "$msh" h test native --key native
 
 clipboard_check() {

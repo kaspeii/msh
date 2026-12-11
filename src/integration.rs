@@ -1,6 +1,9 @@
 use crate::{Result, model::State};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 const START: &str = "# BEGIN msh managed inclusion";
 const END: &str = "# END msh managed inclusion";
@@ -102,23 +105,254 @@ pub(crate) fn enabled(text: &str) -> Result<bool> {
     Ok(owned_range(text)?.is_some())
 }
 
-pub(crate) fn check_conflicts(text: &str, state: &State) -> Result<()> {
-    for line in text.lines() {
-        let mut words = line
-            .trim_start_matches('\u{feff}')
-            .split([' ', '\t', '='])
-            .filter(|p| !p.is_empty());
-        if words
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("host"))
-        {
-            for pattern in words.take_while(|word| !word.starts_with('#')) {
-                let name = pattern.trim_matches('"').to_ascii_lowercase();
-                if state.hosts.contains_key(&name) {
-                    return Err(format!("SSH config already defines host '{name}'").into());
+pub(crate) fn check_conflicts(
+    path: &Path,
+    text: &str,
+    fragment: &Path,
+    state: &State,
+) -> Result<()> {
+    let unmanaged = altered(text, fragment, false)?;
+    let hosts: Vec<_> = state
+        .hosts
+        .iter()
+        .map(|(name, host)| {
+            (
+                name.as_str(),
+                host.bindings.values().any(|keys| !keys.is_empty()),
+            )
+        })
+        .collect();
+    inspect_config(path, &unmanaged, &hosts, &mut Vec::new())
+}
+
+fn inspect_config(
+    path: &Path,
+    text: &str,
+    hosts: &[(&str, bool)],
+    ancestors: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let mut applies = hosts.to_vec();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim_start_matches('\u{feff}').trim_start();
+        let split = line
+            .find(|c: char| c.is_ascii_whitespace() || c == '=')
+            .unwrap_or(line.len());
+        let (directive, value) = line.split_at(split);
+        let directive = directive.to_ascii_lowercase();
+        if !matches!(
+            directive.as_str(),
+            "host" | "match" | "include" | "identityfile" | "certificatefile"
+        ) {
+            continue;
+        }
+        let value = value
+            .trim_start()
+            .strip_prefix('=')
+            .unwrap_or(value.trim_start());
+        #[cfg(windows)]
+        let value = if directive == "include" {
+            value.replace('\\', "/").into()
+        } else {
+            std::borrow::Cow::Borrowed(value)
+        };
+        #[cfg(windows)]
+        let value = value.as_ref();
+        let words = shell_words::split(value)
+            .map_err(|error| format!("{}:{}: {error}", path.display(), number + 1))?;
+        match directive.as_str() {
+            "host" => {
+                applies = hosts
+                    .iter()
+                    .copied()
+                    .filter(|(alias, _)| host_matches(alias, words.iter().map(String::as_str)))
+                    .collect();
+                for (alias, _) in &applies {
+                    if words
+                        .iter()
+                        .any(|pattern| pattern.eq_ignore_ascii_case(alias))
+                    {
+                        return Err(format!(
+                            "{}:{}: SSH config already defines host '{alias}'",
+                            path.display(),
+                            number + 1
+                        )
+                        .into());
+                    }
                 }
             }
+            "match" => {
+                // Other Match conditions may apply. In particular, never evaluate Match exec.
+                applies = hosts.to_vec();
+                if let [criterion, patterns] = words.as_slice()
+                    && criterion.eq_ignore_ascii_case("originalhost")
+                {
+                    applies.retain(|(alias, _)| host_matches(alias, patterns.split(',')));
+                }
+            }
+            "include" if !applies.is_empty() => {
+                for pattern in words {
+                    for included in include_paths(&pattern)? {
+                        let included = fs::canonicalize(included)?;
+                        if ancestors.len() == 16 || ancestors.contains(&included) {
+                            return Err(format!(
+                                "cyclic or deeply nested SSH Include at {}",
+                                included.display()
+                            )
+                            .into());
+                        }
+                        if !fs::metadata(&included)?.is_file() {
+                            return Err(format!(
+                                "SSH Include is not a regular file: {}",
+                                included.display()
+                            )
+                            .into());
+                        }
+                        let config = fs::read_to_string(&included)?;
+                        ancestors.push(included.clone());
+                        inspect_config(&included, &config, &applies, ancestors)?;
+                        ancestors.pop();
+                    }
+                }
+            }
+            "identityfile" | "certificatefile" if !words.is_empty() && words[0] != "none" => {
+                if let Some((alias, _)) = applies.iter().find(|(_, bound)| *bound) {
+                    return Err(format!(
+                        "{}:{}: SSH {directive} adds an identity for managed host '{alias}'",
+                        path.display(),
+                        number + 1
+                    )
+                    .into());
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn host_matches<'a>(alias: &str, patterns: impl Iterator<Item = &'a str>) -> bool {
+    let mut matched = false;
+    for pattern in patterns {
+        if let Some(negative) = pattern.strip_prefix('!') {
+            if wildcard_matches(negative, alias, true) {
+                return false;
+            }
+        } else {
+            matched |= wildcard_matches(pattern, alias, true);
+        }
+    }
+    matched
+}
+
+fn include_paths(pattern: &str) -> Result<Vec<PathBuf>> {
+    if pattern.contains(['%', '$', '[', ']'])
+        || (pattern.starts_with('~') && !pattern.starts_with("~/"))
+    {
+        return Err(format!("unsupported SSH Include pattern {pattern:?}").into());
+    }
+    let path = Path::new(pattern);
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        let home = directories::BaseDirs::new().ok_or("could not locate the home directory")?;
+        match pattern.strip_prefix("~/") {
+            Some(relative) => home.home_dir().join(relative),
+            None => home.home_dir().join(".ssh").join(path),
+        }
+    };
+    #[cfg(windows)]
+    if matches!(absolute.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)))
+    {
+        return Err("network SSH Include paths are unsupported".into());
+    }
+    let mut paths = vec![PathBuf::new()];
+    for part in absolute.components() {
+        let part = part.as_os_str();
+        let Some(pattern) = part.to_str().filter(|part| part.contains(['*', '?'])) else {
+            for path in &mut paths {
+                path.push(part);
+            }
+            continue;
+        };
+        let mut matches = Vec::new();
+        for path in paths {
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(|name| {
+                    (!name.starts_with('.') || pattern.starts_with('.'))
+                        && wildcard_matches(pattern, name, cfg!(windows))
+                }) {
+                    matches.push(entry.path());
+                }
+            }
+        }
+        paths = matches;
+    }
+    paths = paths
+        .into_iter()
+        .filter_map(|path| match fs::metadata(&path) {
+            Ok(_) => Some(Ok(path)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<io::Result<_>>()?;
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn wildcard_matches(pattern: &str, name: &str, ignore_case: bool) -> bool {
+    let pattern: Vec<_> = pattern.chars().collect();
+    let name: Vec<_> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    let mut retry = 0;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some(p);
+                retry = n;
+                p += 1;
+            }
+            Some(c)
+                if *c == '?'
+                    || *c == name[n]
+                    || (ignore_case && c.eq_ignore_ascii_case(&name[n])) =>
+            {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some(position) = star else {
+                    return false;
+                };
+                p = position + 1;
+                retry += 1;
+                n = retry;
+            }
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }

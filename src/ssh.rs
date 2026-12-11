@@ -302,11 +302,20 @@ struct KnownHosts {
     primary: PathBuf,
     others: BTreeSet<PathBuf>,
     algorithms: Vec<String>,
+    hash: bool,
 }
 
 fn incompatible(setting: &str) -> Box<dyn std::error::Error> {
     format!("effective OpenSSH {setting} is not managed by msh; use OpenSSH to manage server trust")
         .into()
+}
+
+fn global_known_hosts() -> Option<[PathBuf; 2]> {
+    #[cfg(windows)]
+    let root = PathBuf::from(std::env::var_os("PROGRAMDATA")?).join("ssh");
+    #[cfg(not(windows))]
+    let root = PathBuf::from("/etc/ssh");
+    Some([root.join("ssh_known_hosts"), root.join("ssh_known_hosts2")])
 }
 
 fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHosts> {
@@ -318,6 +327,8 @@ fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHo
     let secondary_name = path_format(&secondary);
     let mut others = BTreeSet::new();
     let mut algorithms = Vec::new();
+    let mut hash = false;
+    let numeric_host = host.hostname.parse::<std::net::IpAddr>().is_ok();
     let users = if host.users.is_empty() {
         vec![""]
     } else {
@@ -347,20 +358,22 @@ fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHo
                 return Err(incompatible(setting));
             }
         }
-        for setting in [
-            "canonicalizehostname",
-            "verifyhostkeydns",
-            "checkhostip",
-            "hashknownhosts",
-        ] {
+        for setting in ["canonicalizehostname", "verifyhostkeydns", "checkhostip"] {
             if effective.get(setting).is_some_and(|options| {
-                options
-                    .iter()
-                    .any(|option| !matches!(option.as_str(), "no" | "false"))
+                options.iter().any(|option| {
+                    !numeric_host
+                        && !matches!(option.as_str(), "no" | "false")
+                        && !(setting == "verifyhostkeydns" && option == "ask")
+                })
             }) {
                 return Err(incompatible(setting));
             }
         }
+        hash |= effective.get("hashknownhosts").is_some_and(|options| {
+            options
+                .iter()
+                .any(|option| matches!(option.as_str(), "yes" | "true"))
+        });
         let files = effective
             .get("userknownhostsfile")
             .and_then(|values| values.first())
@@ -389,13 +402,12 @@ fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHo
                 let Some(filename @ ("ssh_known_hosts" | "ssh_known_hosts2")) = filename else {
                     return Err(incompatible("GlobalKnownHostsFile"));
                 };
-                #[cfg(windows)]
-                let root =
-                    PathBuf::from(std::env::var_os("PROGRAMDATA").ok_or("PROGRAMDATA is missing")?)
-                        .join("ssh");
-                #[cfg(not(windows))]
-                let root = PathBuf::from(prefix);
-                others.insert(root.join(filename));
+                let [first, second] = global_known_hosts().ok_or("PROGRAMDATA is missing")?;
+                others.insert(if filename == "ssh_known_hosts" {
+                    first
+                } else {
+                    second
+                });
             }
         }
         if let Some(values) = effective.get("hostkeyalgorithms") {
@@ -406,40 +418,65 @@ fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHo
         primary,
         others,
         algorithms,
+        hash,
     })
 }
 
-pub(crate) fn known_fingerprints(
-    store: &store::Store,
-    alias: &str,
-    host: &Host,
-) -> Result<Vec<String>> {
-    // A standalone overridden profile has no user known_hosts until one is supplied.
-    if store.ssh_dir().is_err() {
-        return Ok(Vec::new());
-    }
-    let paths = known_hosts(store, alias, host)?;
+pub(crate) fn known_fingerprints(store: &store::Store, host: &Host) -> Vec<String> {
+    let Ok(directory) = store.ssh_dir() else {
+        return Vec::new();
+    };
+    // ssh -G can execute user-defined Match exec commands. Read local standard sources directly.
     let mut fingerprints = BTreeSet::new();
-    for path in std::iter::once(paths.primary).chain(paths.others) {
-        let Some(text) = store::read_optional(&path)? else {
-            continue;
+    let paths = [
+        directory.join("known_hosts"),
+        directory.join("known_hosts2"),
+    ];
+    for path in paths
+        .into_iter()
+        .chain(global_known_hosts().into_iter().flatten())
+    {
+        let entries = match store::metadata(&path)
+            .map_err(Into::into)
+            .and_then(|entry| {
+                if entry.is_none() {
+                    return Ok(Vec::new());
+                }
+                store::check_type(&path, false)?;
+                known_lines(&path, &endpoint(host))
+            }) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!(
+                    "msh: could not read fingerprints from {}: {error}",
+                    path.display()
+                );
+                continue;
+            }
         };
-        for (number, _) in known_lines(&path, &endpoint(host))? {
-            let line = text
-                .lines()
-                .nth(number - 1)
-                .ok_or("known_hosts changed during lookup")?;
+        for (_, line) in entries {
             let mut fields = line.split_ascii_whitespace();
             if fields.next().is_some_and(|name| name.starts_with('@')) {
-                return Err(incompatible("marked known_hosts entry"));
+                eprintln!(
+                    "msh: marked known_hosts record in {}; inspect it with OpenSSH",
+                    path.display()
+                );
+                continue;
             }
             if let (Some(kind), Some(data)) = (fields.next(), fields.next()) {
-                let key = PublicKey::from_openssh(&format!("{kind} {data}"))?;
-                fingerprints.insert(key.fingerprint(HashAlg::Sha256).to_string());
+                match PublicKey::from_openssh(&format!("{kind} {data}")) {
+                    Ok(key) => {
+                        fingerprints.insert(key.fingerprint(HashAlg::Sha256).to_string());
+                    }
+                    Err(error) => eprintln!(
+                        "msh: could not parse server key in {}: {error}",
+                        path.display()
+                    ),
+                }
             }
         }
     }
-    Ok(fingerprints.into_iter().collect())
+    fingerprints.into_iter().collect()
 }
 
 pub(crate) fn trust_host(
@@ -499,12 +536,12 @@ pub(crate) fn trust_host(
     let previous = store::read_optional(&path)?;
     let text = previous.as_deref().unwrap_or_default();
     let mut remove = Vec::new();
+    let mut hash = paths.hash;
     if previous.is_some() {
-        for (number, name) in known_lines(&path, &destination)? {
-            let line = text
-                .lines()
-                .nth(number - 1)
-                .ok_or("known_hosts changed during lookup")?;
+        for (number, line) in known_lines(&path, &destination)? {
+            if text.lines().nth(number - 1) != Some(&line) {
+                return Err("known_hosts changed during lookup".into());
+            }
             let mut fields = line.split_ascii_whitespace();
             let first = fields.next().ok_or("invalid known_hosts line")?;
             if first.starts_with('@') {
@@ -515,11 +552,12 @@ pub(crate) fn trust_host(
             if fields.next() != Some(candidate.algorithm().as_str()) {
                 continue;
             }
-            if name != destination && !name.starts_with("|1|") {
+            if first != destination && !first.starts_with("|1|") {
                 return Err(
                     "a shared known_hosts pattern matches this host; update it explicitly".into(),
                 );
             }
+            hash |= first.starts_with("|1|");
             remove.push(number);
         }
     }
@@ -532,7 +570,27 @@ pub(crate) fn trust_host(
     if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str(&format!("{destination} {}\n", candidate.to_openssh()?));
+    let new_line = format!("{destination} {}\n", candidate.to_openssh()?);
+    if hash {
+        let temporary = store.private_tempdir()?;
+        let path = temporary.path().join("known_hosts");
+        std::fs::write(&path, &new_line)?;
+        let output = Command::new("ssh-keygen")
+            .args(["-H", "-f"])
+            .arg(&path)
+            .output()?;
+        require_success(output.status)?;
+        let hashed = std::fs::read_to_string(&path)?;
+        if !hashed.starts_with("|1|")
+            || hashed.lines().count() != 1
+            || known_lines(&path, &destination)?.len() != 1
+        {
+            return Err("OpenSSH did not produce a hashed known_hosts entry".into());
+        }
+        updated.push_str(&hashed);
+    } else {
+        updated.push_str(&new_line);
+    }
     if store::read_optional(&path)? != previous {
         return Err("known_hosts changed; retry the operation".into());
     }
@@ -643,10 +701,8 @@ fn known_lines(path: &Path, endpoint: &str) -> Result<Vec<(usize, String)>> {
                     .parse()
                     .map_err(|_| "invalid known_hosts line number")?,
             );
-        } else if let Some(number) = number.take()
-            && let Some(name) = line.split_ascii_whitespace().next()
-        {
-            entries.push((number, name.to_owned()));
+        } else if let Some(number) = number.take() {
+            entries.push((number, line.to_owned()));
         }
     }
     Ok(entries)

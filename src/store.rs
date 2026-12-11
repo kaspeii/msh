@@ -234,9 +234,10 @@ impl Store {
 
     fn check_active_config_conflicts(&self, state: &State) -> Result<()> {
         if let Some(directory) = &self.ssh_directory {
-            let config = read_optional(&directory.join("config"))?.unwrap_or_default();
+            let path = directory.join("config");
+            let config = read_optional(&path)?.unwrap_or_default();
             if integration::enabled(&config)? {
-                integration::check_conflicts(&config, state)?;
+                integration::check_conflicts(&path, &config, &self.root.join("config"), state)?;
             }
         }
         Ok(())
@@ -256,7 +257,7 @@ impl Store {
         let fragment = self.root.join("config");
         let changed = integration::altered(content, &fragment, enabled)?;
         if enabled {
-            integration::check_conflicts(content, &state)?;
+            integration::check_conflicts(&user_config, content, &fragment, &state)?;
             atomic_write(
                 &fragment,
                 integration::render(&state, &self.root)?.as_bytes(),

@@ -125,8 +125,8 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                     }
                 );
             }
-            for fingerprint in ssh::known_fingerprints(store, &name, host)? {
-                println!("Server fingerprint: {fingerprint}");
+            for fingerprint in ssh::known_fingerprints(store, host) {
+                println!("Stored server fingerprint: {fingerprint}");
             }
             Ok(())
         }

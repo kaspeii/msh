@@ -21,21 +21,42 @@ try {
     & tar -xzf $Archive -C $work
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract the release archive' }
     $mshPath = Join-Path $work 'msh-windows-x86_64/msh.exe'
-    $env:MSH_SSH_DIR = Join-Path $work 'ssh profile'
+    $env:MSH_SSH_DIR = Join-Path $work 'ssh профиль'
     $env:MSH_STATE_DIR = Join-Path $env:MSH_SSH_DIR 'msh'
+    $null = New-Item -ItemType Directory -Path $env:MSH_SSH_DIR
+    $sshConfig = Join-Path $env:MSH_SSH_DIR 'config'
+    $knownHostsPath = (Join-Path $env:MSH_SSH_DIR 'known_hosts').Replace('\', '/')
+    [System.IO.File]::WriteAllText(
+        $sshConfig,
+        "Host *`n    UserKnownHostsFile `"$knownHostsPath`"`n    StrictHostKeyChecking yes`n    HashKnownHosts yes`n    IdentityAgent none`n    IdentitiesOnly yes`n"
+    )
+
+    Invoke-Msh k add legacy-fixture --no-passphrase
+    $testKey = Join-Path $env:MSH_STATE_DIR 'keys/legacy-fixture/id_ed25519'
+    $oldKey = (Join-Path $env:MSH_SSH_DIR 'existing key').Replace('\', '/')
+    Copy-Item -LiteralPath $testKey -Destination $oldKey
+    [System.IO.File]::AppendAllText($sshConfig, "Host manual-fixture`n    HostName 127.0.0.1`n    IdentityFile `"$oldKey`"`n")
+    $userConfigBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($sshConfig))
+    $manualBefore = & ssh -G -T -F $sshConfig manual-fixture
+    if ($LASTEXITCODE -ne 0) { throw 'Existing alias configuration could not be loaded' }
 
     Invoke-Msh h add native 127.0.0.1 fixture 32222 --no-passphrase
     Invoke-Msh h trust native --fingerprint $ServerFingerprint --yes
+    $stored = Get-Content -LiteralPath $knownHostsPath
+    if ($stored -notmatch '^\|1\|' -or $stored -match '\[127\.0\.0\.1\]:32222') {
+        throw 'known_hosts did not retain host hashing'
+    }
+    if (-not (Invoke-Msh h show native | Select-String -SimpleMatch $ServerFingerprint)) {
+        throw 'host show did not find the hashed fingerprint'
+    }
     Write-Host 'When asked for the disposable account password, enter msh-native-fixture.'
     Invoke-Msh k install native
     Invoke-Msh h test native --key native
-    $knownHostsPath = (Join-Path $env:MSH_SSH_DIR 'known_hosts').Replace('\', '/')
-    [System.IO.File]::WriteAllText(
-        (Join-Path $env:MSH_SSH_DIR 'config'),
-        "Host *`n    UserKnownHostsFile `"$knownHostsPath`"`n    StrictHostKeyChecking yes`n"
-    )
     Invoke-Msh config enable
-    $sshConfig = Join-Path $env:MSH_SSH_DIR 'config'
+    $manualAfter = & ssh -G -T -F $sshConfig manual-fixture
+    if ($LASTEXITCODE -ne 0 -or (Compare-Object $manualBefore $manualAfter)) {
+        throw 'Integration changed the existing alias configuration'
+    }
     $account = & ssh -F $sshConfig -T native id -un
     if ($LASTEXITCODE -ne 0 -or $account -ne 'fixture') {
         throw 'The generated OpenSSH alias did not connect to fixture'
@@ -56,6 +77,9 @@ try {
         Pop-Location
     }
     Invoke-Msh config disable
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($sshConfig)) -ne $userConfigBytes) {
+        throw 'Integration did not restore the original user config'
+    }
     Invoke-Msh h test native --key native
 
     $privateKey = Join-Path $env:MSH_STATE_DIR 'keys/native/id_ed25519'
@@ -75,6 +99,19 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Could not restore the disposable config ACL' }
     }
     Invoke-Msh h ls
+
+    $junction = Join-Path $work 'redirected profile'
+    $statePath = $env:MSH_STATE_DIR
+    $null = New-Item -ItemType Junction -Path $junction -Target $env:MSH_SSH_DIR
+    try {
+        $env:MSH_STATE_DIR = Join-Path $junction 'msh'
+        & $mshPath h ls
+        if ($LASTEXITCODE -eq 0) { throw 'msh accepted a redirected parent directory' }
+    }
+    finally {
+        $env:MSH_STATE_DIR = $statePath
+        [IO.Directory]::Delete($junction)
+    }
 
     Write-Host 'In the remote shell, run the following, then exit:'
     Write-Host 'printf "msh-native-clipboard" | msh-copy; msh-paste'
