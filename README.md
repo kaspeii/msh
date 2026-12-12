@@ -1,130 +1,142 @@
 # msh
 
+**English** · [Русский](README.ru.md)
+
 **Manage SSH. Keep OpenSSH.**
 
-Кроссплатформенная CLI-утилита для управления SSH-хостами, учётными записями и ключами с поддержкой системного буфера обмена в удалённых сессиях.
+`msh` is a command-line tool for Linux and Windows that manages SSH hosts, accounts, and keys. Use your saved aliases with OpenSSH, SCP, SFTP, and Git, or open a session with `msh` to share text between a remote shell and your local clipboard.
+
+## Quick start
+
+Replace `server.example.com` and `alice` with your server address and login name.
 
 ```bash
-msh h add prod 192.168.1.100
+msh h add prod server.example.com alice
 msh k install prod
 msh prod
 ```
 
-## Возможности
+1. Save the host as `prod` and generate a key pair with the same name. If you omit the login name, `msh h add` defaults to `root`.
+2. Install the public key in the remote account's `authorized_keys` file. You'll need an existing way to sign in, such as a password.
+3. Connect to `prod`. The first time you connect, `msh` asks for permission to install or pair its bundled clipboard helper, `msh-remote`.
 
-- Управление хостами, пользователями и независимыми SSH-ключами.
-- Интеграция со стандартным OpenSSH, SCP, SFTP и Git.
-- Копирование текста между локальным компьютером и удалённой оболочкой.
-- Интерактивный ввод недостающих аргументов.
-- Динамическое автодополнение для Bash, Fish и PowerShell.
-- Поддержка Linux и Windows.
+## Installation
 
-## Установка
+Install the OpenSSH client. Download the archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/kaspeii/msh/releases). Verify the archive's SHA-256 checksum, extract it, and put the executable in a directory on your `PATH`.
 
-Скачайте архив для своей платформы из [Releases](../../releases), проверьте контрольную сумму и поместите исполняемый файл в `PATH`.
-
-| Платформа | Архив |
-|---|---|
+| Client platform | Archive |
+| --- | --- |
 | Linux x86-64 | `msh-linux-x86_64.tar.gz` |
 | Windows x64 | `msh-windows-x86_64.zip` |
 
-Требуется установленный OpenSSH.
+Interactive `msh` sessions require a Linux x86-64 server. On a Linux client, install `xclip` for X11 or `wl-clipboard` for Wayland.
 
-[Подробная инструкция по установке и настройке →](docs/installation.md)
+## OpenSSH integration
 
-## Использование
-
-### Выбор профиля в Linux
-
-По умолчанию `msh` хранит состояние в `~/.ssh/msh`. Домашний каталог определяется по эффективному UID через системную базу пользователей, даже если в `HOME` сохранился чужой путь. При `sudo -u alice msh h ls` используется профиль Alice. При запуске от root с числовым `SUDO_UID` программа выводит путь профиля в `stderr`. При прямом запуске от root без этой переменной предупреждения нет.
-
-Для отдельного профиля задайте абсолютный путь в `MSH_SSH_DIR`. Состояние окажется в его подкаталоге `msh`. Переменная `MSH_STATE_DIR` отдельно задаёт каталог состояния. Если указана только она, для команд, которым нужен SSH-каталог, потребуется также `MSH_SSH_DIR`. Каталоги профиля и файл SSH `config` должны принадлежать текущему пользователю и исключать запись для группы и остальных.
-
-### Подключения
+The first time you add a host interactively, `msh` offers to add an `Include` directive to your SSH config. Press Enter to accept. You can then use the same alias with standard OpenSSH tools and Git over SSH.
 
 ```bash
-msh prod
-msh prod root
-msh root@prod
-```
-
-Если пользователь не указан, msh выбирает единственную или назначенную по умолчанию учётную запись. При неоднозначности предлагает выбор.
-
-### Управление хостами и ключами
-
-```bash
-msh h ls
-msh h add prod server.example
-msh h show prod
-
-msh k ls
-msh k add work
-msh k pub work
-msh k install work prod
-```
-
-Хосты и ключи существуют независимо. Один ключ может использоваться для нескольких учётных записей.
-
-### Буфер обмена
-
-Внутри удалённой сессии:
-
-```bash
-cat report.txt | msh-copy
-```
-
-Текст появится в системном буфере вашего компьютера.
-
-Для передачи текста в обратном направлении подключитесь с явным разрешением:
-
-```bash
-msh prod --trust
-```
-
-Затем на сервере:
-
-```bash
-msh-paste > report.txt
-```
-
-`--trust` разрешает удалённому окружению читать локальный буфер обмена в течение текущей сессии.
-
-Необходимый серверный компонент встроен в клиент и устанавливается при первом подключении с согласия пользователя.
-
-При интерактивном входе `msh-remote` выводит доступные `/run/motd.dynamic` и `/etc/motd` (до 64 КиБ каждый). Файл `~/.hushlogin` на сервере скрывает приветствие. Помощник не запускает сценарии обновления MOTD. Для уже настроенного сервера обновите помощник командой `msh h remote update prod`.
-
-### Интеграция с OpenSSH
-
-После первого успешного интерактивного добавления хоста `msh` предложит подключить фрагмент через `Include` в пользовательском SSH-конфиге. Enter подтверждает выбор. После отказа или `msh config disable` вопрос не повторяется. Без терминала и с `--non-interactive` предложение пропускается. Включить интеграцию вручную можно в любой момент.
-
-В Windows создавайте профиль под той же учётной записью, которой будете пользоваться. При запуске с повышенными правами новые ресурсы профиля получают владельца пользователя. Права и владелец старых ресурсов автоматически не исправляются.
-
-```bash
-msh config enable
-
 ssh prod
 scp file.txt prod:~/
 sftp prod
 ```
 
-msh управляет конфигурацией OpenSSH, но не заменяет его.
+If you decline or run `msh config disable`, the prompt won't appear again. Sessions without a terminal and commands run with `--non-interactive` skip the prompt.
 
-## Интерфейс
+| Command | Action |
+| --- | --- |
+| `msh config preview` | Show the generated OpenSSH configuration without changing files. |
+| `msh config enable` | Add the `Include` directive to your SSH config. |
+| `msh config disable` | Remove the directive and keep your saved hosts and keys. |
 
-| Команда | Назначение |
-|---|---|
-| `msh host` / `msh h` | Управление хостами |
-| `msh user` / `msh u` | Управление учётными записями |
-| `msh key` / `msh k` | Управление ключами |
-| `msh connect` | Расширенная SSH-сессия |
-| `msh config` | Интеграция с OpenSSH |
-| `msh completion` | Автодополнение |
+## Hosts, accounts, and keys
 
-Любая группа команд предоставляет собственную справку через `--help`.
+Connect using the host's default account or specify a login explicitly.
 
-## Документация
+```bash
+msh prod
+msh prod alice
+msh alice@prod
+```
 
-- [Установка и настройка](docs/installation.md)
-- [Руководство пользователя](docs/usage.md)
-- [Безопасность и хранение данных](docs/security.md)
-- [Сборка и разработка](docs/development.md)
+If the host has only one account, `msh` selects it automatically. If several accounts are available and none is set as the default, `msh` prompts you to choose one in an interactive terminal.
+
+```bash
+msh h ls
+msh h show prod
+msh u ls prod
+msh k ls
+```
+
+Keys are stored independently of hosts, so you can use one key for several accounts. To create a key named `work`, print its public key, and use it for `alice@prod`, run the following commands.
+
+```bash
+msh k add work
+msh k pub work
+msh k install work prod alice
+msh u bind prod alice work
+```
+
+`install` authorizes the public key on the server. `bind` tells the local client which key to use for that account.
+
+## Clipboard
+
+To copy text from the server to your local clipboard, run this in the remote shell.
+
+```bash
+msh-copy < report.txt
+```
+
+To let the remote shell read your local clipboard, start a new session from your computer with `--trust`.
+
+```bash
+msh prod --trust
+```
+
+Then run this on the server.
+
+```bash
+msh-paste > report.txt
+```
+
+**Only use `--trust` with a remote environment you trust.** The remote account can read your local clipboard for the duration of that session, including text you copy after connecting.
+
+### Remote helper
+
+To update the helper on an existing host, run `msh h remote update prod` locally.
+
+At interactive login, `msh-remote` displays up to 64 KiB each from `/run/motd.dynamic` and `/etc/motd` when available. It skips scripts that refresh these files. Create `~/.hushlogin` on the server to hide the greeting.
+
+## Profiles and permissions
+
+By default, `msh` stores its state in `~/.ssh/msh`. Use absolute paths for custom profiles.
+
+| Variable | Purpose |
+| --- | --- |
+| `MSH_SSH_DIR` | Select a different SSH directory. State defaults to its `msh` subdirectory. |
+| `MSH_STATE_DIR` | Set a separate state directory. Commands that need an SSH directory also require `MSH_SSH_DIR` when this variable is set. |
+
+**Linux.** `msh` looks up the home directory for the effective user ID in the system account database, even if `HOME` points elsewhere. For example, `sudo -u alice msh h ls` lists Alice's hosts. When running as root with a numeric `SUDO_UID`, `msh` prints the selected profile path to `stderr`. Running directly as root without that variable produces no warning.
+
+The effective user must own the profile directories and SSH `config` file. Group and other users must have no write access to them.
+
+**Windows.** Create the profile under the same Windows account you'll use to run `msh`. Even in an elevated terminal, new profile files and directories belong to that user. `msh` leaves ownership and permissions on existing resources unchanged.
+
+## Command reference
+
+| Command | Purpose |
+| --- | --- |
+| `msh host` / `msh h` | Manage hosts, test connections, and maintain the remote helper. |
+| `msh user` / `msh u` | Manage login names, default accounts, and key assignments. |
+| `msh key` / `msh k` | Generate, import, install, and revoke SSH keys. |
+| `msh connect` | Open an interactive SSH session with clipboard support. |
+| `msh config` | Preview, enable, or disable OpenSSH integration. |
+| `msh completion` | Print a completion script for Bash, Fish, or PowerShell. |
+
+In an interactive terminal, `msh` prompts for missing required arguments. Use `--help` at any level to see the available commands and options.
+
+```bash
+msh --help
+msh h --help
+msh h remote --help
+```
