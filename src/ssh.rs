@@ -12,6 +12,17 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+fn ssh_command() -> Result<Command> {
+    #[cfg(windows)]
+    return Ok(Command::new("ssh"));
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("ssh");
+        command.env("HOME", store::account_home()?);
+        Ok(command)
+    }
+}
+
 pub(crate) struct Target {
     alias: String,
     pub(crate) hostname: String,
@@ -55,7 +66,7 @@ impl Target {
     }
 
     fn basic(&self) -> Result<Command> {
-        let mut ssh = Command::new("ssh");
+        let mut ssh = ssh_command()?;
         if !self.user.is_empty() {
             ssh.args(["-l", &self.user]);
         }
@@ -205,7 +216,7 @@ impl Target {
         }
         config.flush()?;
         drop(config);
-        let mut command = Command::new("ssh");
+        let mut command = ssh_command()?;
         let log = directory.path().join("authentication.log");
         command.args(["-v", "-E"]).arg(&log);
         command.arg("-F").arg(&config_path).args([
@@ -625,7 +636,7 @@ fn probe_with_ssh(store: &store::Store, host: &Host, expected: &str) -> Result<O
         "rsa-sha2-512,rsa-sha2-256",
     ] {
         std::fs::write(&path, "")?;
-        let mut ssh = Command::new("ssh");
+        let mut ssh = ssh_command()?;
         ssh.args(["-F", "none", "-N", "-T", "-p", &host.port.to_string()]);
         // This handshake writes only to the temporary file and offers no credentials or session.
         for (name, value) in [

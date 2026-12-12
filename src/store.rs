@@ -15,6 +15,61 @@ pub(crate) struct Store {
     ssh_directory: Option<PathBuf>,
 }
 
+#[cfg(windows)]
+pub(crate) fn account_home() -> Result<PathBuf> {
+    Ok(directories::BaseDirs::new()
+        .ok_or("could not locate the home directory")?
+        .home_dir()
+        .to_owned())
+}
+
+#[cfg(unix)]
+pub(crate) fn account_home() -> Result<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        mem::MaybeUninit,
+        os::unix::ffi::OsStrExt,
+        ptr,
+    };
+
+    let uid = rustix::process::geteuid().as_raw();
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut found = ptr::null_mut();
+        // getpwuid_r writes the record and its strings into caller-owned storage.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status).into());
+        }
+        // A successful lookup with a non-null result supplies a NUL-terminated
+        // pw_dir. Copy it before releasing the buffer, preserving non-UTF8 paths.
+        if !found.is_null() {
+            let dir = unsafe { (*found).pw_dir };
+            if !dir.is_null() {
+                let path =
+                    PathBuf::from(OsStr::from_bytes(unsafe { CStr::from_ptr(dir) }.to_bytes()));
+                if path.is_absolute() {
+                    return Ok(path);
+                }
+            }
+        }
+        return Err(format!("no absolute home directory for effective UID {uid}").into());
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Changes {
     pub(crate) install: Option<(String, PreparedKey)>,
@@ -31,22 +86,46 @@ impl Store {
     pub(crate) fn open() -> Result<Self> {
         let override_root = override_path("MSH_STATE_DIR")?;
         let override_ssh = override_path("MSH_SSH_DIR")?;
+        let default_ssh = account_home().map(|home| home.join(".ssh"));
         let (root, ssh_directory) = if let Some(root) = override_root {
             (root, override_ssh)
         } else {
             let ssh_dir = match override_ssh {
                 Some(dir) => dir,
-                None => directories::BaseDirs::new()
-                    .ok_or("could not locate the home directory")?
-                    .home_dir()
-                    .join(".ssh"),
+                None => default_ssh
+                    .as_ref()
+                    .map_err(|error| error.to_string())?
+                    .clone(),
             };
             (ssh_dir.join("msh"), Some(ssh_dir))
         };
-        let default_ssh = directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".ssh"));
         for directory in ssh_directory.iter().chain(default_ssh.iter()) {
             if resolved_path(&root)? == resolved_path(directory)? {
                 return Err("state directory must differ from the SSH profile directory".into());
+            }
+        }
+        #[cfg(unix)]
+        {
+            for directory in ssh_directory.iter().chain(std::iter::once(&root)) {
+                permissions::parents(directory)?;
+                if metadata(directory)?.is_some() {
+                    permissions::managed(directory, true, false)?;
+                }
+            }
+            if let Some(directory) = &ssh_directory {
+                let config = directory.join("config");
+                if metadata(&config)?.is_some() {
+                    permissions::managed(&config, false, false)?;
+                }
+            }
+            // Sudo metadata is only a hint for diagnostics, never an identity source.
+            if rustix::process::geteuid().is_root()
+                && std::env::var("SUDO_UID").is_ok_and(|value| value.parse::<u32>().is_ok())
+            {
+                eprintln!(
+                    "Warning: running as root. Using msh profile {}.",
+                    root.display()
+                );
             }
         }
         Ok(Self {

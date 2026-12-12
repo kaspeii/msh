@@ -318,10 +318,10 @@ fn include_paths(pattern: &str) -> Result<Vec<PathBuf>> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
-        let home = directories::BaseDirs::new().ok_or("could not locate the home directory")?;
+        let home = crate::store::account_home()?;
         match pattern.strip_prefix("~/") {
-            Some(relative) => home.home_dir().join(relative),
-            None => home.home_dir().join(".ssh").join(path),
+            Some(relative) => home.join(relative),
+            None => home.join(".ssh").join(path),
         }
     };
     #[cfg(windows)]

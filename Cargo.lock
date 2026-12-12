@@ -702,6 +702,7 @@ dependencies = [
  "directories",
  "getrandom 0.3.4",
  "hmac",
+ "libc",
  "rustix",
  "serde",
  "sha2",

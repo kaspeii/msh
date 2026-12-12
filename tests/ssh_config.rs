@@ -207,6 +207,40 @@ fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
 
 #[cfg(unix)]
 #[test]
+fn v05_include_does_not_follow_inherited_home() {
+    let profile = common::profile();
+    let ssh = profile.path().join("ssh");
+    let foreign = profile.path().join("foreign");
+    fs::create_dir_all(foreign.join(".ssh")).unwrap();
+    fs::create_dir(&ssh).unwrap();
+    let name = format!(
+        "msh-test-{}",
+        profile.path().file_name().unwrap().to_string_lossy()
+    );
+    fs::write(ssh.join("config"), format!("Include {name} ~/{name}\n")).unwrap();
+    for dir in [foreign.clone(), foreign.join(".ssh")] {
+        fs::write(
+            dir.join(&name),
+            "Host staging\n    HostName wrong.example\n",
+        )
+        .unwrap();
+    }
+    ok(&ssh, &["h", "add", "staging", "stage.example", "--no-key"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_msh"))
+        .env("MSH_SSH_DIR", &ssh)
+        .env("HOME", foreign)
+        .args(["config", "enable"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn v06_host_show_is_local_and_warns_when_a_source_is_unreadable() {
     let profile = common::profile();
     let root = profile.path();

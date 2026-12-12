@@ -92,6 +92,32 @@ if [ "$#" -gt 0 ]; then
     msh=$1
     export MSH_TEST_BIN="$msh"
     (
+        unset MSH_SSH_DIR MSH_STATE_DIR SUDO_UID SUDO_USER
+        export HOME="$run_dir/unrelated"
+        "$msh" h ls > "$run_dir/root.out" 2> "$run_dir/root.err"
+        test ! -s "$run_dir/root.err"
+        export SUDO_UID="$(id -u operator)" SUDO_USER=operator
+        "$msh" h ls > "$run_dir/sudo.out" 2> "$run_dir/sudo.err"
+        cmp "$run_dir/root.out" "$run_dir/sudo.out"
+        grep -Fq 'Warning: running as root. Using msh profile /root/.ssh/msh' "$run_dir/sudo.err"
+        MSH_STATE_DIR="$run_dir/explicit" "$msh" h ls 2> "$run_dir/explicit.err" > /dev/null
+        grep -Fq "$run_dir/explicit" "$run_dir/explicit.err"
+        test ! -e "$HOME"
+        runuser -u guest -- env HOME=/root SUDO_UID="$SUDO_UID" SUDO_USER=operator \
+            "$msh" h add own own.example --no-key 2> "$run_dir/guest.err" || { cat "$run_dir/guest.err"; exit 1; }
+        test ! -s "$run_dir/guest.err"
+        test -f /home/guest/.ssh/msh/state.toml
+        if MSH_STATE_DIR="$run_dir/safe" MSH_SSH_DIR=/home/guest/.ssh "$msh" config enable 2> "$run_dir/foreign.err"; then exit 1; fi
+        grep -Fq 'unsafe ownership' "$run_dir/foreign.err"
+        test ! -e /home/guest/.ssh/config
+        test ! -e "$run_dir/safe"
+        mkdir "$run_dir/unsafe"
+        chmod 777 "$run_dir/unsafe"
+        if MSH_STATE_DIR="$run_dir/safe" MSH_SSH_DIR="$run_dir/unsafe" "$msh" config enable 2> "$run_dir/unsafe.err"; then exit 1; fi
+        test ! -e "$run_dir/unsafe/config"
+        echo 'Effective UID, sudo diagnostics and explicit profile isolation verified'
+    )
+    (
         export MSH_SSH_DIR="$run_dir/offer"
         "$msh" --non-interactive h add scripted scripted.example --no-key
         test ! -e "$MSH_SSH_DIR/config"

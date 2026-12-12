@@ -22,30 +22,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open an interactive SSH session with clipboard support
     Connect(ConnectArgs),
-    Completion {
-        shell: crate::completion::Shell,
-    },
+    /// Print a completion script for Bash, Fish, or PowerShell
+    Completion { shell: crate::completion::Shell },
     #[command(name = "__complete", hide = true)]
     Complete {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         words: Vec<String>,
     },
+    /// Manage saved hosts and test SSH connections
     #[command(visible_alias = "h")]
     Host {
         #[command(subcommand)]
         command: HostCommand,
     },
+    /// Manage login names and key assignments for each host
     #[command(visible_alias = "u")]
     User {
         #[command(subcommand)]
         command: UserCommand,
     },
+    /// Manage SSH keys and authorize them on remote hosts
     #[command(visible_alias = "k")]
     Key {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// Control how OpenSSH uses the hosts and keys saved in msh
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -72,18 +76,23 @@ struct ShorthandArgs {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
+    /// Preview the generated OpenSSH configuration without changing files
     Preview,
+    /// Add an Include directive so OpenSSH can use saved host aliases
     Enable,
+    /// Remove the msh Include directive while keeping all saved hosts
     Disable,
 }
 
 #[derive(Subcommand)]
 enum KeyCommand {
+    /// Add a public key to a remote account's authorized_keys file
     Install {
         key: Option<String>,
         host: Option<String>,
         user: Option<String>,
     },
+    /// Remove a public key from a remote account's authorized_keys file
     Revoke {
         key: Option<String>,
         host: Option<String>,
@@ -91,30 +100,32 @@ enum KeyCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Generate a new Ed25519 key pair and save it under a name
     Add {
         name: Option<String>,
         #[arg(long)]
         no_passphrase: bool,
     },
+    /// Copy an existing private key and its matching public key into msh
     Import {
         name: Option<String>,
         private: Option<String>,
         public: Option<String>,
     },
+    /// List saved keys, their algorithms, and the accounts that use them
     Ls,
-    Show {
-        name: Option<String>,
-    },
-    Pub {
-        name: Option<String>,
-    },
-    Passphrase {
-        name: Option<String>,
-    },
+    /// Show a key's fingerprint, file paths, and assigned accounts
+    Show { name: Option<String> },
+    /// Print the public key in OpenSSH format for sharing
+    Pub { name: Option<String> },
+    /// Set, change, or remove the passphrase protecting a private key
+    Passphrase { name: Option<String> },
+    /// Rename a saved key and update its local account assignments
     Rename {
         name: Option<String>,
         new: Option<String>,
     },
+    /// Delete an unassigned key pair without revoking remote access
     Rm {
         name: Option<String>,
         #[arg(long)]
@@ -124,16 +135,19 @@ enum KeyCommand {
 
 #[derive(Subcommand)]
 enum HostCommand {
+    /// Manage the msh-remote clipboard helper on a remote account
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// Test SSH access to a host, optionally with a specific key
     Test {
         host: Option<String>,
         user: Option<String>,
         #[arg(long)]
         key: Option<String>,
     },
+    /// Save a server key in known_hosts after checking its fingerprint
     Trust {
         host: Option<String>,
         #[arg(long)]
@@ -141,11 +155,13 @@ enum HostCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Save a host and optionally set up a login and SSH key
     Add(HostAdd),
+    /// List saved hosts with their addresses, default users, and ports
     Ls,
-    Show {
-        name: Option<String>,
-    },
+    /// Show connection settings, accounts, keys, and stored fingerprints
+    Show { name: Option<String> },
+    /// Change the hostname or SSH port of a saved host
     Edit {
         name: Option<String>,
         #[arg(long)]
@@ -153,10 +169,12 @@ enum HostCommand {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
     },
+    /// Change a host's local alias without changing its address
     Rename {
         name: Option<String>,
         new: Option<String>,
     },
+    /// Remove a saved host and its local account settings
     Rm {
         name: Option<String>,
         #[arg(long)]
@@ -166,9 +184,13 @@ enum HostCommand {
 
 #[derive(Subcommand)]
 enum RemoteCommand {
+    /// Install msh-remote and pair this client with the remote account
     Install(RemoteArgs),
+    /// Update the remote clipboard helper for the selected account
     Update(RemoteArgs),
+    /// Uninstall the remote helper and remove its local pairing
     Remove(RemoteArgs),
+    /// Check whether msh-remote is installed and report its version
     Status(RemoteArgs),
 }
 
@@ -203,34 +225,39 @@ struct HostAdd {
 
 #[derive(Subcommand)]
 enum UserCommand {
+    /// Print the remote account's authorized_keys file over SSH
     Keys {
         host: Option<String>,
         user: Option<String>,
     },
+    /// Save a login name locally for an existing host
     Add {
         host: Option<String>,
         user: Option<String>,
     },
-    Ls {
-        host: Option<String>,
-    },
+    /// List saved logins, their keys, and the default for a host
+    Ls { host: Option<String> },
+    /// Forget a saved login without deleting the remote account
     Rm {
         host: Option<String>,
         user: Option<String>,
         #[arg(long)]
         yes: bool,
     },
+    /// Set or clear the default login for a saved host
     Default {
         host: Option<String>,
         user: Option<String>,
         #[arg(long, conflicts_with = "user")]
         clear: bool,
     },
+    /// Assign a local key to a login without installing it remotely
     Bind {
         host: Option<String>,
         user: Option<String>,
         key: Option<String>,
     },
+    /// Unlink a local key from a login without revoking remote access
     Unbind {
         host: Option<String>,
         user: Option<String>,
@@ -302,4 +329,31 @@ fn table<const COLUMNS: usize>(
             }
         }
     }
+}
+
+#[test]
+fn help_describes_every_visible_command() {
+    fn check(mut group: clap::Command) {
+        let help = group.render_long_help().to_string();
+        for command in group.get_subcommands().filter(|cmd| !cmd.is_hide_set()) {
+            let name = command.get_name();
+            let about = command
+                .get_about()
+                .unwrap_or_else(|| panic!("missing help for {name}"))
+                .to_string();
+            assert!(!about.trim().is_empty());
+            assert!(
+                help.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.trim_start().starts_with(&about))
+                }),
+                "missing description for {name} in {help}"
+            );
+            if name != "help" && command.has_subcommands() {
+                check(command.clone());
+            }
+        }
+    }
+    check(Cli::command());
 }
