@@ -93,7 +93,10 @@ case "$1" in
         for app in msh-copy msh-paste; do
             path=$home/bin/$app
             if [ -e "$path" ] || [ -L "$path" ]; then
-                [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ] || exit 1
+                [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ] || {
+                    echo "msh: conflicting remote helper: $app" >&2
+                    exit 1
+                }
             fi
         done
         for app in msh-copy msh-paste; do

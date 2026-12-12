@@ -13,7 +13,12 @@ publish() { sh /msh-test/publish-release.sh "$work" "$dist"; }
 publish
 first=$(cat "$dist/CURRENT")
 mv "$windows/msh.exe" "$work/saved.exe"
-if publish; then exit 1; fi
+if publish 2>"$work/error"; then
+    echo 'Unexpectedly published a bundle without msh.exe' >&2
+    exit 1
+fi
+grep -Fq 'msh.exe' "$work/error" || { cat "$work/error" >&2; exit 1; }
+echo 'Verified that an incomplete bundle preserves the current release'
 test "$(cat "$dist/CURRENT")" = "$first"
 (cd "$dist/$first" && sha256sum -c SHA256SUMS)
 mv "$work/saved.exe" "$windows/msh.exe"

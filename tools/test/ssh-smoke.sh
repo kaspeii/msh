@@ -222,7 +222,13 @@ if [ "$#" -gt 1 ]; then
     cp /home/operator/.ssh/authorized_keys "$run_dir/auth-before"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
     ssh -F "$run_dir/config" fixture 'mkdir -p ~/.msh-remote/bin && echo existing > ~/.msh-remote/bin/msh-paste'
-    if "$msh" h remote install lab --remote-package "$package"; then exit 1; fi
+    if "$msh" h remote install lab --remote-package "$package" 2>"$run_dir/conflict.log"; then
+        echo 'Unexpectedly overwrote a conflicting remote helper' >&2
+        exit 1
+    fi
+    grep -Fq 'conflicting remote helper: msh-paste' "$run_dir/conflict.log" ||
+        { cat "$run_dir/conflict.log" >&2; exit 1; }
+    echo 'Verified that a conflicting remote helper prevents installation'
     ssh -F "$run_dir/config" fixture 'test ! -L ~/.msh-remote/bin/msh-copy && test "$(cat ~/.msh-remote/bin/msh-paste)" = existing && rm ~/.msh-remote/bin/msh-paste'
     if env -u DISPLAY -u WAYLAND_DISPLAY timeout 10 script -qefc \
         'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
