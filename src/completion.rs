@@ -1,12 +1,70 @@
 use crate::{Result, model::State};
 use clap::{Command, ValueEnum};
 use std::collections::BTreeSet;
+mod profile;
+pub(crate) use profile::Profile;
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
 pub(crate) enum Shell {
     Bash,
     Fish,
     Powershell,
+}
+
+impl Shell {
+    pub(crate) fn detect() -> Option<Self> {
+        // SHELL names the login shell, which can differ from the calling shell.
+        let name = parent_name()?.to_ascii_lowercase();
+        match name.trim().trim_end_matches(".exe") {
+            "bash" => Some(Self::Bash),
+            "fish" => Some(Self::Fish),
+            "pwsh" | "powershell" => Some(Self::Powershell),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn parent_name() -> Option<String> {
+    let pid = rustix::process::getppid()?.as_raw_pid();
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+}
+
+#[cfg(windows)]
+fn parent_name() -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+
+    // Both lookups use the same snapshot, regardless of enumeration order.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // The snapshot is a new handle owned by this function.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let find = |pid| {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+        while ok != 0 {
+            if entry.th32ProcessID == pid {
+                return Some(entry);
+            }
+            ok = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+        }
+        None
+    };
+    let parent = find(find(std::process::id())?.th32ParentProcessID)?;
+    let len = parent.szExeFile.iter().position(|&c| c == 0)?;
+    String::from_utf16(&parent.szExeFile[..len]).ok()
 }
 
 pub(crate) fn script(shell: Shell) -> &'static str {
@@ -49,7 +107,7 @@ complete -c msh -f -a '(__msh_complete)'
     $words = @(
         $commandAst.CommandElements | Select-Object -Skip 1 |
             Where-Object { $_.Extent.EndOffset -le ($cursorPosition - $wordToComplete.Length) } |
-            ForEach-Object { $_.Value ?? $_.Extent.Text }
+            ForEach-Object { if ($null -ne $_.Value) { $_.Value } else { $_.Extent.Text } }
     )
     & msh __complete -- @words "$wordToComplete" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
@@ -151,6 +209,9 @@ fn in_values(state: &State, path: &[&str], words: &[&str]) -> Vec<String> {
             .map_or_else(Vec::new, |host| host.users.iter().cloned().collect())
     };
     match (path, words) {
+        (["completion"] | ["completion", _], []) => {
+            ["bash", "fish", "powershell"].map(String::from).into()
+        }
         ([], []) | (["connect"], []) => hosts(),
         ([], [host]) | (["connect"], [host]) => accounts(host),
         (["host", "show" | "rm" | "edit" | "rename" | "trust" | "test"], [])

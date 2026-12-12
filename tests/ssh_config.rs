@@ -81,6 +81,70 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
 }
 
 #[test]
+#[cfg(windows)]
+fn v05_windows_openssh_and_git_resolve_the_same_identity() {
+    let profile = common::profile();
+    let root = profile.path().join("ssh test");
+    ok(
+        &root,
+        &[
+            "h",
+            "add",
+            "git-fixture",
+            "git.example",
+            "git",
+            "--no-passphrase",
+        ],
+    );
+    ok(&root, &["config", "enable"]);
+    let config = root.join("config");
+    let home = directories::BaseDirs::new().unwrap();
+    if !root.starts_with(home.home_dir()) {
+        eprintln!("LocalAppData is outside the home directory");
+        return;
+    }
+    let generated = fs::read_to_string(&config).unwrap();
+    assert!(generated.contains("Include \"~/"));
+    let key = root.join("msh/keys/git-fixture/id_ed25519");
+    let expected = format!(
+        "identityfile ~/{}",
+        key.strip_prefix(home.home_dir())
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    );
+    let git = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap())
+        .join("Git/usr/bin/ssh.exe");
+    for client in [std::path::PathBuf::from("ssh"), git] {
+        if client.is_absolute() && !client.is_file() {
+            eprintln!("Git for Windows not installed at {}", client.display());
+            continue;
+        }
+        let result = Command::new(&client)
+            .args(["-G", "-T", "-F"])
+            .arg(&config)
+            .arg("git-fixture")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(result.stdout).unwrap();
+        for line in [
+            "hostname git.example",
+            "user git",
+            "identitiesonly yes",
+            &expected,
+        ] {
+            assert!(
+                result.status.success() && text.lines().any(|s| s == line),
+                "{}: missing {line}: {}",
+                client.display(),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn v05_existing_alias_conflict_leaves_config_untouched() {
     let root = common::profile();
     let original = "Host STAGING\n    HostName existing.example\n";
@@ -113,6 +177,19 @@ fn v05_generated_include_handles_literal_percent_and_glob_characters() {
 
     // Simulate the marker block previously emitted without literal glob encoding.
     let legacy = generated.replace("ssh [%%]d [[]fixture[]]", "ssh %d [fixture]");
+    #[cfg(windows)]
+    let legacy = legacy.replace(
+        "Include \"~/",
+        &format!(
+            "Include \"{}/",
+            directories::BaseDirs::new()
+                .unwrap()
+                .home_dir()
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        ),
+    );
     fs::write(&config, legacy).unwrap();
     ok(&root, &["config", "enable"]);
     assert_eq!(fs::read_to_string(&config).unwrap(), generated);

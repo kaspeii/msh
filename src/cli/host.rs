@@ -261,5 +261,12 @@ fn add_host(store: &Store, prompt: Prompt, args: HostAdd) -> Result<()> {
             "msh: host saved. OpenSSH setup failed: {error}. Retry with 'msh config enable'."
         );
     }
+    if prompt.available
+        && let Err(error) = super::completion::offer(store)
+    {
+        eprintln!(
+            "msh: host saved. Completion setup failed: {error}. Retry with 'msh completion enable'."
+        );
+    }
     Ok(())
 }

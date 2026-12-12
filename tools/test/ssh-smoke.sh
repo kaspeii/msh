@@ -116,6 +116,19 @@ if [ "$#" -gt 0 ]; then
         if MSH_STATE_DIR="$run_dir/safe" MSH_SSH_DIR="$run_dir/unsafe" "$msh" config enable 2> "$run_dir/unsafe.err"; then exit 1; fi
         test ! -e "$run_dir/unsafe/config"
         echo 'Effective UID, sudo diagnostics and explicit profile isolation verified'
+        # Test the normal profile without -F, including a stale HOME during setup.
+        install -o deploy -g users -m 600 "$run_dir/known_hosts" /home/deploy/.ssh/known_hosts
+        install -o deploy -g users -m 600 "$run_dir/deploy" /home/deploy/test-key
+        install -o deploy -g users -m 600 "$run_dir/deploy.pub" /home/deploy/test-key.pub
+        as_deploy() { runuser -u deploy -- env -u SUDO_UID -u SUDO_USER HOME=/root "$msh" "$@"; }
+        as_deploy k import work /home/deploy/test-key /home/deploy/test-key.pub
+        as_deploy h add portable 127.0.0.1 deploy 2222 --key work
+        as_deploy config enable
+        grep -Fxq 'Include "msh/config"' /home/deploy/.ssh/config
+        grep -Fxq '    IdentityFile "~/.ssh/msh/keys/work/id_ed25519"' /home/deploy/.ssh/msh/config
+        test "$(runuser -u deploy -- ssh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes portable id -un)" = deploy
+        as_deploy config disable
+        echo 'Portable Include and IdentityFile verified by real SSH login'
     )
     (
         export MSH_SSH_DIR="$run_dir/offer"

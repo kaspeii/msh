@@ -1,4 +1,4 @@
-use crate::{Result, model};
+use crate::{Result, completion::Shell, model};
 use dialoguer::{Confirm, Input, Select};
 use std::io::{self, IsTerminal};
 
@@ -57,6 +57,30 @@ impl Prompt {
             return Err("this operation requires --yes outside an interactive terminal".into());
         }
         Ok(Confirm::new().with_prompt(question).interact()?)
+    }
+
+    pub(super) fn completion_shell(self, supplied: Option<Shell>) -> Result<Shell> {
+        if let Some(shell) = supplied {
+            return Ok(shell);
+        }
+        if !self.force_optional
+            && let Some(shell) = Shell::detect()
+        {
+            return Ok(shell);
+        }
+        if !self.available {
+            return Err(
+                "could not detect shell; specify bash, fish, or powershell as the last argument"
+                    .into(),
+            );
+        }
+        let index = Select::new()
+            .with_prompt("Shell")
+            .items(&["Bash", "Fish", "PowerShell"])
+            .default(0)
+            .interact_opt()?
+            .ok_or("cancelled")?;
+        Ok([Shell::Bash, Shell::Fish, Shell::Powershell][index])
     }
 
     pub(super) fn choose_user(self, host: &model::Host) -> Result<Option<String>> {

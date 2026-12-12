@@ -34,6 +34,17 @@ fn fails(profile: &Path, args: &[&str], diagnostic: &str) {
 }
 
 #[test]
+fn completion_script_does_not_require_a_profile() {
+    let result = output(
+        Path::new("invalid-relative-profile"),
+        &["completion", "fish"],
+    );
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert!(result.stdout.starts_with(b"function __msh_complete"));
+}
+
+#[test]
 fn v01_required_arguments_and_conflicting_modes() {
     let profile = common::profile();
     fails(

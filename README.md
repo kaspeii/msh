@@ -33,6 +33,8 @@ Interactive `msh` sessions require a Linux x86-64 server. On a Linux client, ins
 
 ## OpenSSH integration
 
+On Linux and Windows, the default profile uses `Include "msh/config"` and key paths such as `IdentityFile "~/.ssh/msh/keys/prod/id_ed25519"`. These paths work with OpenSSH and Git for Windows. Paths outside your home directory stay absolute. If you already enabled integration, run `msh config enable` once after updating to refresh both files.
+
 The first time you add a host interactively, `msh` offers to add an `Include` directive to your SSH config. Press Enter to accept. You can then use the same alias with standard OpenSSH tools and Git over SSH.
 
 ```bash
@@ -122,6 +124,22 @@ The effective user must own the profile directories and SSH `config` file. Group
 
 **Windows.** Create the profile under the same Windows account you'll use to run `msh`. Even in an elevated terminal, new profile files and directories belong to that user. `msh` leaves ownership and permissions on existing resources unchanged.
 
+## Shell completion
+
+Run `msh completion enable` once, then open a new shell. On your first interactive host setup, `msh` also offers to enable completion if it recognizes your shell. Declining the offer or running `disable` stops further prompts for that shell in the current msh profile.
+
+| Command | Action |
+| --- | --- |
+| `msh completion` | Show the configuration status and startup file in a terminal. |
+| `msh completion status` | Show the status even when redirecting output. |
+| `msh completion enable` | Add a marked completion block to the shell's startup file. |
+| `msh completion disable` | Remove the block added by msh. |
+| `msh completion print` | Print the script for manual setup. |
+
+You can specify a shell, for example `msh completion enable fish`, or use `--interactive` to choose from a menu. The supported shells are Bash (`~/.bashrc`), Fish (`~/.config/fish/completions/msh.fish`), and PowerShell (the current user's console `$PROFILE`). Run the command from the PowerShell edition you use. The status describes the file on disk. A shell started with `-NoProfile` will skip it.
+
+The installer leaves recognized manual setups and edited blocks untouched. For compatibility, `msh completion bash`, `msh completion fish`, and `msh completion powershell` still print scripts. Piping or redirecting bare `msh completion` also prints the script.
+
 ## Command reference
 
 | Command | Purpose |
@@ -131,7 +149,7 @@ The effective user must own the profile directories and SSH `config` file. Group
 | `msh key` / `msh k` | Generate, import, install, and revoke SSH keys. |
 | `msh connect` | Open an interactive SSH session with clipboard support. |
 | `msh config` | Preview, enable, or disable OpenSSH integration. |
-| `msh completion` | Print a completion script for Bash, Fish, or PowerShell. |
+| `msh completion` | Manage tab completion for Bash, Fish, or PowerShell. |
 
 In an interactive terminal, `msh` prompts for missing required arguments. Use `--help` at any level to see the available commands and options.
 

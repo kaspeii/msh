@@ -140,6 +140,10 @@ impl Store {
         })
     }
 
+    pub(crate) fn completion_choice(&self, shell: crate::completion::Shell) -> PathBuf {
+        self.root.join(format!("completion-{shell:?}-choice"))
+    }
+
     pub(crate) fn key_root(&self) -> PathBuf {
         self.root.join("keys")
     }
@@ -510,7 +514,7 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     persist(prepare(path, data)?, path)
 }
 
-fn prepare(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
+pub(crate) fn prepare(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     if metadata(path)?.is_some() {
         check_type(path, false)?;
     }

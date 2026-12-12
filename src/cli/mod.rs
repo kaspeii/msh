@@ -1,3 +1,4 @@
+mod completion;
 mod connect;
 mod host;
 mod key;
@@ -24,8 +25,14 @@ struct Cli {
 enum Command {
     /// Open an interactive SSH session with clipboard support
     Connect(ConnectArgs),
-    /// Print a completion script for Bash, Fish, or PowerShell
-    Completion { shell: crate::completion::Shell },
+    /// Manage tab completion for Bash, Fish, or PowerShell
+    #[command(args_conflicts_with_subcommands = true)]
+    Completion {
+        #[command(subcommand)]
+        action: Option<completion::Action>,
+        /// Print the script for this shell (shorthand for print SHELL)
+        shell: Option<crate::completion::Shell>,
+    },
     #[command(name = "__complete", hide = true)]
     Complete {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -268,27 +275,24 @@ enum UserCommand {
 pub(crate) fn run() -> Result<()> {
     let args = Cli::parse();
     let prompt = Prompt::new(args.interactive, args.non_interactive)?;
-    let store = Store::open()?;
     match args.command {
-        Command::Connect(args) => connect::run(&store, prompt, args),
+        Command::Connect(args) => connect::run(&Store::open()?, prompt, args),
         Command::Shorthand(words) => {
             let args = ShorthandArgs::try_parse_from(
                 std::iter::once("msh").chain(words.iter().map(String::as_str)),
             )?;
-            connect::run(&store, prompt, args.connect)
+            connect::run(&Store::open()?, prompt, args.connect)
         }
-        Command::Completion { shell } => {
-            print!("{}", crate::completion::script(shell));
-            Ok(())
-        }
+        Command::Completion { action, shell } => completion::run(prompt, action, shell),
         Command::Complete { words } => {
-            crate::completion::complete(Cli::command(), &store.read()?, words)
+            crate::completion::complete(Cli::command(), &Store::open()?.read()?, words)
         }
-        Command::Host { command } => host::run(&store, prompt, command),
-        Command::User { command } => user::run(&store, prompt, command),
-        Command::Key { command } => key::run(&store, prompt, command),
+        Command::Host { command } => host::run(&Store::open()?, prompt, command),
+        Command::User { command } => user::run(&Store::open()?, prompt, command),
+        Command::Key { command } => key::run(&Store::open()?, prompt, command),
         Command::Config { command } => match command {
             ConfigCommand::Preview => {
+                let store = Store::open()?;
                 println!(
                     "# User configuration: {}",
                     store.ssh_dir()?.join("config").display()
@@ -296,8 +300,8 @@ pub(crate) fn run() -> Result<()> {
                 print!("{}", store.preview_config()?);
                 Ok(())
             }
-            ConfigCommand::Enable => store.set_integration(true),
-            ConfigCommand::Disable => store.set_integration(false),
+            ConfigCommand::Enable => Store::open()?.set_integration(true),
+            ConfigCommand::Disable => Store::open()?.set_integration(false),
         },
     }
 }
