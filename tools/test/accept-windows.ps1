@@ -39,7 +39,7 @@ try {
     $manualBefore = & ssh -G -T -F $sshConfig manual-fixture
     if ($LASTEXITCODE -ne 0) { throw 'Existing alias configuration could not be loaded' }
 
-    Invoke-Msh h add native 127.0.0.1 fixture 32222 --no-passphrase
+    Invoke-Msh --non-interactive h add native 127.0.0.1 fixture 32222 --no-passphrase
     Invoke-Msh h trust native --fingerprint $ServerFingerprint --yes
     $stored = Get-Content -LiteralPath $knownHostsPath
     if ($stored -notmatch '^\|1\|' -or $stored -match '\[127\.0\.0\.1\]:32222') {

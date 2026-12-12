@@ -22,7 +22,7 @@ mkdir "$MSH_SSH_DIR"
 config="$MSH_SSH_DIR/config"
 printf 'Host *\n    UserKnownHostsFile "%s/known_hosts"\n    StrictHostKeyChecking yes\n    HashKnownHosts yes\n    IdentityAgent none\n    IdentitiesOnly yes\n' \
     "$MSH_SSH_DIR" > "$config"
-"$msh" h add native 127.0.0.1 fixture 32222 --no-passphrase
+"$msh" --non-interactive h add native 127.0.0.1 fixture 32222 --no-passphrase
 "$msh" h trust native --fingerprint "$fingerprint" --yes
 grep -q '^|1|' "$MSH_SSH_DIR/known_hosts"
 "$msh" h show native | grep -Fq "$fingerprint"

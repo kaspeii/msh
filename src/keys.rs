@@ -103,6 +103,10 @@ impl PreparedKey {
         if !command.stdout(Stdio::inherit()).status()?.success() {
             return Err("ssh-keygen did not generate a key".into());
         }
+        #[cfg(windows)]
+        for path in [kind.private_file(dir.path()), kind.public_file(dir.path())] {
+            permissions::own_new(&path, false)?;
+        }
         validate_pair(dir.path(), kind, false, true)?;
         Ok(Self { dir, kind })
     }
@@ -150,9 +154,13 @@ pub(crate) fn change_passphrase(root: &Path, source: &Path, kind: KeyKind) -> Re
     {
         return Err("ssh-keygen did not change the passphrase".into());
     }
+    #[cfg(windows)]
+    permissions::own_new(&temporary, false)?;
     validate_pair(prepared.dir.path(), kind, false, true)?;
     let installed = kind.private_file(source);
     let mut pending = tempfile::NamedTempFile::new_in(source)?;
+    #[cfg(windows)]
+    permissions::own_new(pending.path(), false)?;
     io::copy(&mut fs::File::open(temporary)?, &mut pending)?;
     pending.as_file().sync_all()?;
     pending.persist(installed)?;
@@ -235,7 +243,7 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn new_private_file(path: &Path) -> io::Result<fs::File> {
+fn new_private_file(path: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -243,7 +251,10 @@ fn new_private_file(path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    permissions::own_new(path, false)?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -258,6 +269,7 @@ pub(crate) fn protect_staging(path: &Path) -> Result<()> {
     let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?)
         .join("System32");
     let sid = permissions::current_user_sid()?;
+    permissions::own_new(path, true)?;
     let status = Command::new(system.join("icacls.exe"))
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])

@@ -2,7 +2,7 @@ use crate::{Result, store};
 use std::path::Path;
 
 #[cfg(windows)]
-pub(crate) use platform::current_user_sid;
+pub(crate) use platform::{current_user_sid, own_new};
 
 pub(crate) fn managed(path: &Path, directory: bool, secret: bool) -> Result<()> {
     store::check_type(path, directory)?;
@@ -68,7 +68,7 @@ mod platform {
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW,
-                SE_FILE_OBJECT,
+                SE_FILE_OBJECT, SetNamedSecurityInfoW,
             },
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
             IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
@@ -156,6 +156,53 @@ mod platform {
             }
     }
 
+    // Elevated tokens can default to BUILTIN\Administrators. Only call for
+    // resources we just created, never to repair an existing profile.
+    pub(crate) fn own_new(path: &Path, directory: bool) -> Result<()> {
+        store::check_type(path, directory)?;
+        let data = token_user()?;
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut descriptor = Descriptor(ptr::null_mut());
+        let mut owner = ptr::null_mut();
+        let mut status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor.0,
+            )
+        };
+        if status == 0
+            && !owner.is_null()
+            && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 }
+        {
+            status = unsafe {
+                SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    data.as_ptr(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                )
+            };
+        }
+        if status != 0 {
+            return Err(format!(
+                "could not initialize owner of {}: {}",
+                path.display(),
+                io::Error::from_raw_os_error(status as i32)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn check(path: &Path, policy: Policy) -> Result<()> {
         // Windows grants TrustedInstaller ownership of system directories, including C:\.
         let service: Vec<_> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
@@ -196,8 +243,11 @@ mod platform {
             Policy::Managed { .. } => !owner.is_null() && unsafe { EqualSid(owner, user) != 0 },
             Policy::Ancestor => trusted(owner, user, installer.0),
         };
-        if !valid_owner || acl.is_null() {
-            return Err(format!("unsafe owner or missing ACL at {}", path.display()).into());
+        if !valid_owner {
+            return Err(format!("unsafe owner at {}", path.display()).into());
+        }
+        if acl.is_null() {
+            return Err(format!("missing DACL at {}", path.display()).into());
         }
 
         const REPLACE: u32 = GENERIC_WRITE | GENERIC_ALL | 0x000D_0040; // delete, write DAC/owner, delete child

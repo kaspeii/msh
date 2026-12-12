@@ -245,5 +245,21 @@ fn add_host(store: &Store, prompt: Prompt, args: HostAdd) -> Result<()> {
         }
         state.hosts.insert(name, host);
         Ok(())
-    })
+    })?;
+    if prompt.available
+        && let Err(error) = store.offer_integration(|path| {
+            Ok(dialoguer::Confirm::new()
+                .with_prompt(format!(
+                    "Enable OpenSSH integration (add Include to {})?",
+                    path.display()
+                ))
+                .default(true)
+                .interact()?)
+        })
+    {
+        eprintln!(
+            "msh: host saved. OpenSSH setup failed: {error}. Retry with 'msh config enable'."
+        );
+    }
+    Ok(())
 }

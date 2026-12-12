@@ -6,6 +6,7 @@ pid=
 compositor=
 wayland_runtime=
 cleanup() {
+    if [ "$run_dir/motd" -ef /run/motd.dynamic ]; then rm /run/motd.dynamic; fi
     if [ -n "$compositor" ]; then
         kill "$compositor" 2>/dev/null || true
         wait "$compositor" 2>/dev/null || true
@@ -89,6 +90,20 @@ printf 'OpenSSH fixture: verified host key; default operator and explicit deploy
 
 if [ "$#" -gt 0 ]; then
     msh=$1
+    export MSH_TEST_BIN="$msh"
+    (
+        export MSH_SSH_DIR="$run_dir/offer"
+        "$msh" --non-interactive h add scripted scripted.example --no-key
+        test ! -e "$MSH_SSH_DIR/config"
+        (sleep 1; printf '\n') |
+            timeout 10 script -qefc 'exec "$MSH_TEST_BIN" h add offered offered.example --no-key' /dev/null > "$run_dir/offer.log"
+        grep -Fq 'Enable OpenSSH integration' "$run_dir/offer.log"
+        ssh -G -T -F "$MSH_SSH_DIR/config" offered | grep -Fxq 'hostname offered.example'
+        "$msh" config disable
+        timeout 10 script -qefc 'exec "$MSH_TEST_BIN" h add disabled disabled.example --no-key' /dev/null </dev/null > "$run_dir/disabled.log"
+        if grep -Fq 'Enable OpenSSH integration' "$run_dir/disabled.log"; then exit 1; fi
+        echo 'OpenSSH offer accepted by Enter, suppressed after disable'
+    )
     export MSH_SSH_DIR="$run_dir/client"
     mkdir "$MSH_SSH_DIR"
     cp "$run_dir/known_hosts" "$MSH_SSH_DIR/known_hosts"
@@ -250,10 +265,15 @@ if [ "$#" -gt 1 ]; then
     fi
     grep -Fq 'For ordinary SSH' "$run_dir/refused.log"
     test "$("$msh" h remote status lab)" = 'msh-remote is not installed'
+    printf 'msh fixture welcome\n' > "$run_dir/motd"
+    chmod 644 "$run_dir/motd"
+    ln "$run_dir/motd" /run/motd.dynamic
     (sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'shopt -q login_shell && test "$MSH_FIXTURE_LOGIN" = bash && test "${PATH%%:*}" = "$HOME/profile-tools" && type msh-copy >/dev/null; exit $?') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab' \
             /dev/null > "$run_dir/first-connect.log" 2>&1 ||
         { cat "$run_dir/first-connect.log" >&2; exit 1; }
+    test "$(grep -Fc 'msh fixture welcome' "$run_dir/first-connect.log")" = 1
+    rm /run/motd.dynamic
     "$msh" h remote update lab --remote-package "$package"
     printf 'Bash and Fish login profiles and clipboard commands verified\n'
     "$msh" h remote status lab | grep -q '^msh-remote/'

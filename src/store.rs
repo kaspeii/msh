@@ -260,6 +260,33 @@ impl Store {
 
     pub(crate) fn set_integration(&self, enabled: bool) -> Result<()> {
         let _lock = self.lock()?;
+        self.configure_integration(enabled)
+    }
+
+    pub(crate) fn offer_integration(&self, ask: impl FnOnce(&Path) -> Result<bool>) -> Result<()> {
+        let Some(directory) = &self.ssh_directory else {
+            return Ok(());
+        };
+        let _lock = self.lock()?;
+        let choice = self.root.join("openssh-choice");
+        if metadata(&choice)?.is_some() {
+            permissions::managed(&choice, false, false)?;
+            return Ok(());
+        }
+        let config = directory.join("config");
+        if integration::enabled(&read_optional(&config)?.unwrap_or_default())? {
+            return atomic_write(&choice, b"enabled\n");
+        }
+        if ask(&config)? {
+            atomic_write(&choice, b"requested\n")?;
+            self.configure_integration(true)
+        } else {
+            atomic_write(&choice, b"declined\n")
+        }
+    }
+
+    // Caller holds the profile lock. The Include remains the source of truth.
+    fn configure_integration(&self, enabled: bool) -> Result<()> {
         let state = self.read_for_write()?;
         let directory = self.ssh_dir()?;
         let user_config = directory.join("config");
@@ -282,21 +309,23 @@ impl Store {
             }
             persist(pending, &user_config)?;
         }
-        Ok(())
+        atomic_write(
+            &self.root.join("openssh-choice"),
+            if enabled { b"enabled\n" } else { b"disabled\n" },
+        )
     }
 
     pub(crate) fn lock(&self) -> Result<File> {
         permissions::parents(&self.root)?;
-        let new = metadata(&self.root)?.is_none();
-        ensure_directory(&self.root)?;
         #[cfg(windows)]
-        if new {
-            crate::keys::protect_staging(&self.root)?;
+        if create_directory(&self.root)? {
+            keys::protect_staging(&self.root)?;
         }
         #[cfg(not(windows))]
-        let _ = new;
+        ensure_directory(&self.root)?;
         permissions::managed(&self.root, true, false)?;
         let path = self.root.join("state.lock");
+        #[cfg(not(windows))]
         if metadata(&path)?.is_some() {
             permissions::managed(&path, false, false)?;
         }
@@ -307,6 +336,19 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(windows)]
+        let lock = match options.create_new(true).open(&path) {
+            Ok(file) => {
+                permissions::own_new(&path, false)?;
+                file
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                permissions::managed(&path, false, false)?;
+                options.create_new(false).create(false).open(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        #[cfg(not(windows))]
         let lock = options.open(&path)?;
         lock.lock()?;
         Ok(lock)
@@ -345,7 +387,26 @@ fn override_path(variable: &str) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
+#[cfg(windows)]
+fn create_directory(path: &Path) -> Result<bool> {
+    if metadata(path)?.is_none() {
+        fs::create_dir_all(path.parent().ok_or("missing parent directory")?)?;
+        match fs::create_dir(path) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    check_type(path, true)?;
+    Ok(false)
+}
+
 pub(crate) fn ensure_directory(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if create_directory(path)? {
+        permissions::own_new(path, true)?;
+    }
+    #[cfg(not(windows))]
     if metadata(path)?.is_none() {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -376,6 +437,8 @@ fn prepare(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     }
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().ok_or("missing parent directory")?)?;
+    #[cfg(windows)]
+    permissions::own_new(file.path(), false)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
     Ok(file)
@@ -421,6 +484,36 @@ pub(crate) fn check_type(path: &Path, directory: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integration_offer_remembers_choice_and_explicit_disable() -> Result<()> {
+        #[cfg(windows)]
+        let profile = tempfile::tempdir_in(directories::BaseDirs::new().unwrap().data_local_dir())?;
+        #[cfg(unix)]
+        let profile = tempfile::tempdir()?;
+        for choice in ["yes", "no", "disable"] {
+            let ssh = profile.path().join(choice);
+            let store = Store {
+                root: ssh.join("msh"),
+                ssh_directory: Some(ssh.clone()),
+            };
+            store.update(|_| Ok(()))?;
+            if choice == "disable" {
+                store.set_integration(false)?;
+            } else {
+                store.offer_integration(|_| Ok(choice == "yes"))?;
+            }
+            store.offer_integration(|_| panic!("repeated offer"))?;
+            assert_eq!(ssh.join("config").exists(), choice == "yes");
+            store.set_integration(true)?;
+            assert!(integration::enabled(&fs::read_to_string(
+                ssh.join("config")
+            )?)?);
+            store.set_integration(false)?;
+            store.offer_integration(|_| panic!("disabled"))?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn external_edit_survives_transaction() {

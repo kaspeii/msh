@@ -4,7 +4,7 @@ mod linux {
     use std::env;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::{self, Read, Write};
+    use std::io::{self, IsTerminal, Read, Write};
     use std::net::{Ipv4Addr, TcpStream};
     use std::num::NonZeroU16;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -18,6 +18,47 @@ mod linux {
 
     fn home() -> Result<PathBuf> {
         Ok(PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?).join(".msh-remote"))
+    }
+
+    fn print_motd(home: &Path, files: &[&Path], mut output: impl Write) {
+        if home.join(".hushlogin").try_exists().unwrap_or(true) {
+            return;
+        }
+        let mut seen = Vec::new();
+        for path in files {
+            let Ok(info) = path.metadata() else { continue };
+            let id = (info.dev(), info.ino());
+            if !info.is_file() || seen.contains(&id) {
+                continue;
+            }
+            if let Ok(file) = fs::File::open(path) {
+                seen.push(id);
+                let _ = io::copy(&mut file.take(65536), &mut output);
+            }
+        }
+        let _ = output.flush();
+    }
+
+    #[test]
+    fn motd_respects_hushlogin_and_skips_duplicate_or_missing_files() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        fs::write(root.join("dynamic"), "updates\n").unwrap();
+        fs::write(root.join("static"), "welcome\n").unwrap();
+        std::os::unix::fs::symlink("dynamic", root.join("alias")).unwrap();
+        let paths: [&Path; 4] = [
+            &root.join("missing"),
+            &root.join("dynamic"),
+            &root.join("alias"),
+            &root.join("static"),
+        ];
+        let mut bytes = Vec::new();
+        print_motd(root, &paths, &mut bytes);
+        assert_eq!(bytes, b"updates\nwelcome\n");
+        fs::write(root.join(".hushlogin"), "").unwrap();
+        bytes.clear();
+        print_motd(root, &paths, &mut bytes);
+        assert!(bytes.is_empty());
     }
 
     fn directory_is_private(path: &Path) -> bool {
@@ -130,6 +171,13 @@ mod linux {
                 command.args(["--init-command", "contains -- \"$MSH_REMOTE_BIN\" $PATH; or set -gx PATH \"$MSH_REMOTE_BIN\" $PATH"]);
             }
             _ => {}
+        }
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            print_motd(
+                home.parent().ok_or("missing home directory")?,
+                &[Path::new("/run/motd.dynamic"), Path::new("/etc/motd")],
+                io::stdout().lock(),
+            );
         }
         let status = command.status();
         if port.is_none() && private_socket(Path::new(&socket), owner) {
