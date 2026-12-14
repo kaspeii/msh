@@ -510,8 +510,11 @@ fn known_hosts(store: &store::Store, alias: &str, host: &Host) -> Result<KnownHo
             temporary_trust: None,
         };
         let effective = target.effective(false)?;
+        // HostKeyAlias is a literal lookup name, even when its value is "none".
+        if effective.contains_key("hostkeyalias") {
+            return Err(incompatible("hostkeyalias"));
+        }
         for setting in [
-            "hostkeyalias",
             "revokedhostkeys",
             "proxycommand",
             "proxyjump",

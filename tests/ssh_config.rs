@@ -378,3 +378,28 @@ fn coincident_profiles_preserve_user_config_before_any_write() {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 }
+
+/// OpenSSH uses even the literal alias "none" as the known_hosts lookup name.
+/// Refuse to manage the default endpoint before attempting a host key scan.
+#[test]
+fn trust_rejects_literal_none_host_key_alias() {
+    let profile = common::profile();
+    let root = profile.path();
+    ok(
+        root,
+        &["h", "add", "lab", "127.0.0.1", "alice", "1", "--no-key"],
+    );
+    let known = root.join("known_hosts");
+    let original = b"# existing trust records\n";
+    fs::write(&known, original).unwrap();
+    fs::write(root.join("config"), "Host lab\n    HostKeyAlias none\n").unwrap();
+    let fingerprint = format!("SHA256:{}", "A".repeat(43));
+    let output = run(
+        root,
+        &["h", "trust", "lab", "--fingerprint", &fingerprint, "--yes"],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("hostkeyalias"), "{error}");
+    assert_eq!(fs::read(known).unwrap(), original);
+}
