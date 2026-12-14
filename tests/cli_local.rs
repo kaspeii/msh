@@ -41,6 +41,36 @@ fn completion_script_does_not_require_a_profile() {
     assert!(result.stdout.starts_with(b"function __msh_complete"));
 }
 
+/// Batch helper updates skip unpaired accounts and reject a simultaneous target.
+#[test]
+fn remote_update_all_skips_unpaired_accounts() {
+    let profile = common::profile();
+    let path = profile.path();
+    for alias in ["prod", "mirror"] {
+        ok(
+            path,
+            &["h", "add", alias, "prod.example", "alice", "--no-key"],
+        );
+    }
+    let args = [
+        "h",
+        "remote",
+        "update",
+        "--all",
+        "--remote-package",
+        "does-not-exist",
+    ];
+    assert_eq!(
+        ok(path, &args),
+        "Updated 0, skipped 1 unpaired, failed 0.\n"
+    );
+    fails(
+        path,
+        &["h", "remote", "update", "--all", "prod", "alice"],
+        "cannot be used with",
+    );
+}
+
 /// Exercises the same dynamic completion endpoint that Clink calls, including
 /// a trailing empty word after the user types a space.
 #[test]

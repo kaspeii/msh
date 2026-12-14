@@ -338,6 +338,31 @@ if [ "$#" -gt 1 ]; then
     server_pairs=/home/operator/.msh-remote/clients
     pair_file=$(find "$server_pairs" -maxdepth 1 -type f -print -quit)
     test -n "$pair_file"
+    cp "$pair_file" "$run_dir/pair-before-update"
+    mark_helper_outdated() {
+        printf '%s\n' '#!/bin/sh' 'echo msh-remote/0.0.0/2' |
+            runuser -u operator -- sh -c 'cat > "$HOME/.msh-remote/bin/msh-remote"'
+    }
+    mark_helper_outdated
+    if (sleep 1; printf 'n\n') |
+        timeout 10 script -qefc 'exec "$MSH_TEST_BIN" connect operator@lab --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/refused-update.log" 2>&1; then
+        echo 'Declining an update unexpectedly opened a session' >&2
+        exit 1
+    fi
+    grep -Fq 'and reconnect?' "$run_dir/refused-update.log"
+    grep -Fq 'msh host remote update operator@lab' "$run_dir/refused-update.log"
+    test "$("$msh" h remote status operator@lab)" = 'Incompatible msh-remote version: msh-remote/0.0.0/2'
+    (sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'type msh-copy >/dev/null; exit $?') |
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect operator@lab --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/accepted-update.log" 2>&1 ||
+        { cat "$run_dir/accepted-update.log" >&2; exit 1; }
+    grep -Fq 'and reconnect?' "$run_dir/accepted-update.log"
+    cmp "$pair_file" "$run_dir/pair-before-update"
+    mark_helper_outdated
+    "$msh" h remote update --all --remote-package "$package" | grep -Fxq 'operator@lab: updated'
+    test "$("$msh" h remote status operator@lab)" = "$("$package" --version)"
+    cmp "$pair_file" "$run_dir/pair-before-update"
     # A temporary clipboard session must not reuse or replace the registered device.
     cp "$MSH_SSH_DIR/known_hosts" "$run_dir/hosts-before-force"
     cp -R "$MSH_SSH_DIR/msh/pairings" "$run_dir/pairings-before-force"

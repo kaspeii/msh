@@ -281,8 +281,14 @@ enum HostCommand {
 enum RemoteCommand {
     /// Install msh-remote and pair this client with the remote account
     Install(RemoteArgs),
-    /// Update the remote clipboard helper for the selected account
-    Update(RemoteArgs),
+    /// Update the remote clipboard helper for one account or all paired accounts
+    Update {
+        #[command(flatten)]
+        args: RemoteArgs,
+        /// Update all accounts paired with this profile without prompting
+        #[arg(long, conflicts_with_all = ["host", "user"])]
+        all: bool,
+    },
     /// Uninstall the remote helper and remove its local pairing
     Remove(RemoteArgs),
     /// Check whether msh-remote is installed and report its version

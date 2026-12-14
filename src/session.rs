@@ -5,6 +5,7 @@ use crate::{
     store::{self, Store},
 };
 use msh::clipboard_protocol::{self as wire, INCOMPATIBLE, MAX_TEXT, MISSING, UNPAIRED, VERSION};
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -219,6 +220,18 @@ fn remote_binary(requested: Option<&Path>) -> Result<std::borrow::Cow<'static, [
     Ok(std::borrow::Cow::Owned(binary))
 }
 
+/// Loads the helper once and validates its executable format before any uploads.
+fn checked_remote_binary(package: Option<&Path>) -> Result<std::borrow::Cow<'static, [u8]>> {
+    let binary = remote_binary(package)?;
+    if binary.len() > 33_554_432
+        || binary.get(..6) != Some(b"\x7fELF\x02\x01")
+        || binary.get(18..20) != Some(&[62, 0])
+    {
+        return Err("remote package must be a Linux x86-64 ELF binary up to 32 MiB".into());
+    }
+    Ok(binary)
+}
+
 pub(crate) fn pairing_id(hostname: &str, port: u16, user: &str) -> String {
     wire::identity(format!("{user}:{hostname}:{port}").as_bytes())
 }
@@ -244,21 +257,26 @@ fn read_pairing(store: &Store, target: &Target) -> Result<Option<[u8; 32]>> {
     ))
 }
 
-/// Probes the shell before upload. A temporary session never reads, reuses or
-/// persists a normal pairing secret, even when both endpoints share a HOME.
+/// Loads and installs the helper for an explicitly selected account.
 fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<[u8; 32]> {
-    let binary = remote_binary(package)?;
-    if binary.len() > 33_554_432
-        || binary.get(..6) != Some(b"\x7fELF\x02\x01")
-        || binary.get(18..20) != Some(&[62, 0])
-    {
-        return Err("remote package must be a Linux x86-64 ELF binary up to 32 MiB".into());
-    }
-    crate::diagnostics::require_shell(target)?;
+    let binary = checked_remote_binary(package)?;
+    install_binary(store, target, &binary, false)
+}
+
+/// Probes the shell before upload and preserves the pairing if present. Batch
+/// updates require an existing pairing under the endpoint lock. Temporary
+/// sessions always use a fresh secret without touching persistent pairings.
+fn install_binary(
+    store: &Store,
+    target: &Target,
+    binary: &[u8],
+    require_pairing: bool,
+) -> Result<[u8; 32]> {
     if target.temporary() {
+        crate::diagnostics::require_shell(store, target)?;
         target.ensure_current(&store.read()?)?;
         let secret = wire::random()?;
-        upload(target, &binary, &secret)?;
+        upload(target, binary, &secret)?;
         return Ok(secret);
     }
     let _endpoint = store.endpoint_lock(target)?;
@@ -266,9 +284,13 @@ fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<[u8
     let previous = read_pairing(store, target)?;
     let secret = match previous {
         Some(secret) => secret,
+        None if require_pairing => {
+            return Err("local pairing was removed; connect again to re-pair".into());
+        }
         None => wire::random()?,
     };
-    upload(target, &binary, &secret)?;
+    crate::diagnostics::require_shell(store, target)?;
+    upload(target, binary, &secret)?;
     let _lock = store.lock()?;
     verify_pairing(store, target, previous)?;
     let root = store.pairing_root();
@@ -276,6 +298,66 @@ fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<[u8
     permissions::managed(&root, true, true)?;
     store::atomic_write(&pairing_path(store, target), &secret)?;
     Ok(secret)
+}
+
+/// Updates the helper once per paired endpoint in batch mode. Reports
+/// individual failures and keeps processing the remaining saved accounts.
+pub(crate) fn update_all(store: &Store, package: Option<&Path>) -> Result<()> {
+    let state = store.read()?;
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut skipped = 0;
+    let mut failed = 0;
+    for (alias, host) in &state.hosts {
+        for user in &host.users {
+            if !seen.insert((&host.hostname, host.port, user)) {
+                continue;
+            }
+            let result = Target::new(store, &state, alias.clone(), user.clone(), true)
+                .and_then(|target| Ok(read_pairing(store, &target)?.map(|_| target)));
+            match result {
+                Ok(Some(target)) => targets.push(target),
+                Ok(None) => skipped += 1,
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("msh: {user}@{alias}: {}", error.to_string().escape_debug());
+                }
+            }
+        }
+    }
+    let mut updated = Vec::new();
+    if !targets.is_empty() {
+        let binary = checked_remote_binary(package)?;
+        for target in targets {
+            match install_binary(store, &target, &binary, true) {
+                Ok(_) => {
+                    updated.push(format!("{}@{}", target.user, target.alias()));
+                }
+                Err(error) => {
+                    failed += 1;
+                    eprintln!(
+                        "msh: {}@{}: {}",
+                        target.user,
+                        target.alias(),
+                        error.to_string().escape_debug()
+                    );
+                }
+            }
+        }
+    }
+    let report = (|| {
+        for account in &updated {
+            crate::output::outln!("{account}: updated")?;
+        }
+        crate::output::outln!(
+            "Updated {}, skipped {skipped} unpaired, failed {failed}.",
+            updated.len()
+        )
+    })();
+    if failed > 0 {
+        return Err(format!("could not update msh-remote for {failed} account(s)").into());
+    }
+    report
 }
 
 /// Refuses to publish a stale local pairing after an acknowledged remote change.
@@ -339,13 +421,21 @@ trap 'rm -rf -- "$dir"' EXIT
     )
 }
 
-/// Opens a clipboard session, pairing persistently only for normal connections.
+/// Describes the helper maintenance for which an interactive session can ask.
+#[derive(Clone, Copy)]
+pub(crate) enum HelperSetup {
+    Pair,
+    Update,
+    Temporary,
+}
+
+/// Opens a clipboard session and retries at most once after approved maintenance.
 pub(crate) fn connect(
     store: &Store,
     target: &Target,
     trust: bool,
     package: Option<&Path>,
-    offer_install: impl Fn() -> Result<bool>,
+    offer_setup: impl Fn(HelperSetup) -> Result<bool>,
 ) -> Result<()> {
     if !io::IsTerminal::is_terminal(&io::stdin()) {
         return Err("msh connect requires an interactive terminal".into());
@@ -359,7 +449,7 @@ pub(crate) fn connect(
     };
     let mut installed = false;
     loop {
-        if let Some(secret) = pairing {
+        let setup = if let Some(secret) = pairing {
             let client = wire::identity(&secret);
             let result = run_shell(target, secret, &client, trust);
             if target.temporary()
@@ -374,14 +464,24 @@ pub(crate) fn connect(
             }
             let status = result?;
             match status.code() {
-                Some(MISSING | UNPAIRED) if !installed => {}
-                Some(INCOMPATIBLE) if !target.temporary() => {
-                    return Err("msh-remote version mismatch; use msh host remote update".into());
-                }
+                Some(MISSING | UNPAIRED) if !installed => HelperSetup::Pair,
+                Some(INCOMPATIBLE) if !target.temporary() => HelperSetup::Update,
                 _ => return ssh::require_success(status),
             }
-        }
-        if installed || !offer_install()? {
+        } else if target.temporary() {
+            HelperSetup::Temporary
+        } else {
+            HelperSetup::Pair
+        };
+        if installed || !offer_setup(setup)? {
+            if matches!(setup, HelperSetup::Update) {
+                return Err(format!(
+                    "msh-remote version mismatch; use msh host remote update {}@{}",
+                    target.user,
+                    target.alias()
+                )
+                .into());
+            }
             return Err(format!(
                 "msh-remote not paired. For ordinary SSH use msh connect {}@{} --ssh{}",
                 target.user,

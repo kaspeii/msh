@@ -10,8 +10,8 @@ use crate::{
     store::Store,
 };
 use ssh_key::{Algorithm, HashAlg};
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -229,17 +229,9 @@ fn probe(
     strict: Option<(&str, KeyKind, PathBuf)>,
 ) -> Result<Report> {
     let effective = target.effective(false)?;
-    let private = if strict.is_some() {
-        Some(store.private_tempdir()?)
-    } else {
-        None
-    };
+    let private = store.private_tempdir()?;
     let command = if let Some((_, pair, directory)) = &strict {
-        target.strict_command(
-            private.as_ref().expect("strict config directory").path(),
-            &effective,
-            &pair.private_file(directory),
-        )?
+        target.strict_command(private.path(), &effective, &pair.private_file(directory))?
     } else {
         target.command_with(&effective, "yes")?
     };
@@ -253,7 +245,7 @@ fn probe(
             Ok(key)
         })
         .transpose()?;
-    let (mut report, trace) = run_probe(command, target)?;
+    let (mut report, trace) = run_probe(command, target, private.path())?;
     if let Some(expected) = expected {
         let kind = match expected.algorithm() {
             Algorithm::Ed25519 => "ED25519",
@@ -469,11 +461,15 @@ fn github_no_shell(hostname: &str, output: &process::Captured) -> bool {
         .any(|text| text.to_ascii_lowercase().contains("invalid command"))
 }
 
-/// Runs an exec challenge and reads evidence from the separate OpenSSH log.
-/// Helper enrollment and diagnostics both require the same authentication event.
-fn run_probe(mut command: std::process::Command, target: &Target) -> Result<(Report, String)> {
-    let log_file = tempfile::NamedTempFile::new()?;
-    command.args(["-vv", "-T", "-E"]).arg(log_file.path());
+/// Runs an exec challenge and reads authentication evidence from OpenSSH's
+/// separate log. The directory is private and SSH opens the file itself.
+fn run_probe(
+    mut command: std::process::Command,
+    target: &Target,
+    directory: &Path,
+) -> Result<(Report, String)> {
+    let log_path = directory.join("ssh.log");
+    command.args(["-vv", "-T", "-E"]).arg(&log_path);
     for (name, value) in [
         ("ConnectTimeout", "8"),
         ("ConnectionAttempts", "1"),
@@ -489,25 +485,16 @@ fn run_probe(mut command: std::process::Command, target: &Target) -> Result<(Rep
     }
     target.destination(&mut command);
     let token = challenge(&mut command)?;
-    let result = process::capture_logged(
-        &mut command,
-        SSH_LIMIT,
-        !target.batch,
-        Some(log_file.as_file()),
-    )?;
-    let mut trace = Vec::new();
-    log_file
-        .reopen()?
-        .take(4 * 1024 * 1024)
-        .read_to_end(&mut trace)?;
-    let trace = String::from_utf8_lossy(&trace);
+    let result = process::capture_logged(&mut command, SSH_LIMIT, !target.batch, Some(&log_path))?;
+    let trace = process::read_log(&log_path)?;
     let report = interpret(&trace, &result, &target.hostname, &token);
-    Ok((report, trace.into_owned()))
+    Ok((report, trace))
 }
 
 /// Requires both an authenticated connection and a working shell before upload.
-pub(crate) fn require_shell(target: &Target) -> Result<()> {
-    let (report, _) = run_probe(target.initial_command()?, target)?;
+pub(crate) fn require_shell(store: &Store, target: &Target) -> Result<()> {
+    let private = store.private_tempdir()?;
+    let (report, _) = run_probe(target.initial_command()?, target, private.path())?;
     if report.succeeded() {
         if report.stages[6] == Outcome::Ok {
             return Ok(());

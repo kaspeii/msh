@@ -1,7 +1,7 @@
 use super::{ConnectArgs, prompt::Prompt};
 use crate::{Result, model, session, ssh::Target, store::Store};
 
-/// Selects plain OpenSSH before any clipboard, pairing or helper setup.
+/// Selects plain OpenSSH or asks for consent to prepare the clipboard helper.
 pub(super) fn run(store: &Store, prompt: Prompt, args: ConnectArgs) -> Result<()> {
     let raw = prompt.required(args.host, "host")?;
     let state = store.read()?;
@@ -17,19 +17,24 @@ pub(super) fn run(store: &Store, prompt: Prompt, args: ConnectArgs) -> Result<()
         &target,
         args.trust,
         args.remote_package.as_deref(),
-        || {
+        |setup| {
             if !prompt.available {
                 return Ok(false);
             }
-            let action = if args.force {
-                "Upload a temporary msh-remote for this session on"
-            } else {
-                "Pair this device and install or update msh-remote if needed on"
+            let account = format!("{}@{}", target.user, target.hostname);
+            let question = match setup {
+                session::HelperSetup::Pair => format!(
+                    "Pair this device and install or update msh-remote if needed on {account}?"
+                ),
+                session::HelperSetup::Update => format!(
+                    "msh-remote version mismatch. Update to {} on {account} and reconnect?",
+                    msh::clipboard_protocol::VERSION
+                ),
+                session::HelperSetup::Temporary => {
+                    format!("Upload a temporary msh-remote for this session on {account}?")
+                }
             };
-            prompt.confirm(
-                false,
-                format!("{action} {}@{}?", target.user, target.hostname),
-            )
+            prompt.confirm(false, question)
         },
     )
 }

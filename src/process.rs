@@ -2,6 +2,7 @@
 
 use crate::Result;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -236,12 +237,12 @@ pub(crate) fn capture(
 }
 
 /// Drains both streams concurrently with bounded buffering. The optional -E log
-/// stays separate from remote stderr and is checked while the command runs.
+/// stays separate from remote stderr. OpenSSH creates it after the subprocess starts.
 pub(crate) fn capture_logged(
     command: &mut Command,
     limit: Duration,
     interactive: bool,
-    log: Option<&std::fs::File>,
+    log: Option<&Path>,
 ) -> Result<Captured> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if !interactive {
@@ -277,10 +278,15 @@ pub(crate) fn capture_logged(
     let mut streams = [Vec::new(), Vec::new()];
     let mut eof = false;
     let (status, timed_out) = loop {
-        if let Some(file) = log
-            && file.metadata()?.len() > LIMIT as u64
-        {
-            return Err("SSH log exceeds 4 MiB".into());
+        if let Some(path) = log {
+            match path.metadata() {
+                Ok(metadata) if metadata.len() > LIMIT as u64 => {
+                    return Err("SSH log exceeds 4 MiB".into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         if Instant::now() >= child.end {
             break (child.stop()?, true);
@@ -311,6 +317,22 @@ pub(crate) fn capture_logged(
         stderr,
         timed_out,
     })
+}
+
+/// Reads the local OpenSSH log after exit without accepting an oversized trace.
+/// A failed launcher can leave no log, in which case stderr still holds the error.
+pub(crate) fn read_log(path: &Path) -> Result<String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut trace = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut trace)?;
+    if trace.len() > LIMIT {
+        return Err("SSH log exceeds 4 MiB".into());
+    }
+    Ok(String::from_utf8_lossy(&trace).into_owned())
 }
 
 /// Asks Linux to terminate OpenSSH if msh's spawning thread dies, including

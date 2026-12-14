@@ -22,7 +22,10 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
         HostCommand::Remote { command } => {
             let (action, args) = match command {
                 RemoteCommand::Install(args) => ("install", args),
-                RemoteCommand::Update(args) => ("update", args),
+                RemoteCommand::Update { args, all: true } => {
+                    return session::update_all(store, args.remote_package.as_deref());
+                }
+                RemoteCommand::Update { args, all: false } => ("update", args),
                 RemoteCommand::Remove(args) => ("remove", args),
                 RemoteCommand::Status(args) => ("status", args),
             };

@@ -654,8 +654,8 @@ exit 8
     }
 }
 
-/// Both diagnostic paths require a fresh connection. Even echoing the current
-/// challenge with a successful exit cannot replace OpenSSH's authentication log.
+/// SSH must be able to create its own log. Echoing the current challenge with
+/// a successful exit cannot replace independent authentication evidence.
 #[cfg(unix)]
 #[test]
 fn diagnostics_reject_stdout_without_authentication() {
@@ -680,13 +680,22 @@ fn diagnostics_reject_stdout_without_authentication() {
     fs::write(
         &fake,
         r#"#!/bin/sh
+next_is_log=0
 for arg do
+    if [ "$next_is_log" = 1 ]; then
+        log=$arg
+        next_is_log=0
+        continue
+    fi
     case "$arg" in
         -G) echo 'controlpath /tmp/example'; exit 0 ;;
+        -E) next_is_log=1 ;;
         ControlPath=none) isolated=1 ;;
     esac
 done
 test "$isolated" = 1 || exit 9
+test -n "$log" || exit 9
+(set -C; printf '%s' "${SSH_TEST_AUTH_LOG:-}" > "$log") || exit 9
 printf '%s\n' "${arg##* }" | tee "$LAB/token"
 "#,
     )
@@ -708,6 +717,20 @@ printf '%s\n' "${arg##* }" | tee "$LAB/token"
         assert_ne!(token, previous);
         previous = token;
     }
+    let output = msh(&ssh, &["h", "test", "prod"])
+        .env("LAB", dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env(
+            "SSH_TEST_AUTH_LOG",
+            "Authenticated to example using \"publickey\".\n",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Kill the first writer while ssh-keygen owns a staging directory. A retry

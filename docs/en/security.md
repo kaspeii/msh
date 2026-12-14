@@ -51,6 +51,6 @@ On a normal first connection, msh asks before sending the bundled Linux x86-64 h
 
 Each local profile pairs independently. Its secret is stored in the profile's `pairings/` directory and in `~/.msh-remote/clients/<id>` on the server. A second device therefore prompts again. Pairing uploads the binary again but replaces it only if the contents differ. `msh h remote remove prod` removes the helper and all device pairings for that remote account.
 
-To update the helper on an existing host, run `msh h remote update prod` locally.
+If the helper version is incompatible, msh offers to update it and reconnect. To update manually, run `msh h remote update prod`. Use `msh h remote update --all` to update every account paired with the current local profile without prompts.
 
 At interactive login, `msh-remote` displays up to 64 KiB each from `/run/motd.dynamic` and `/etc/motd` when available. It skips scripts that refresh these files. Create `~/.hushlogin` on the server to hide the greeting.
