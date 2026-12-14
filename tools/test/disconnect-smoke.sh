@@ -6,7 +6,7 @@ stalled=
 child=
 ssh_master() {
     ssh -F "$MSH_SSH_DIR/config" -S "$work/master" -l operator -p 2222 \
-        -i "$MSH_SSH_DIR/msh/keys/bootstrap/id_ed25519" -o HostName=127.0.0.1 "$@" lab
+        -i "$MSH_SSH_DIR/msh/keys/$bootstrap/id_ed25519" -o HostName=127.0.0.1 "$@" lab
 }
 cleanup() {
     if [ -n "$stalled" ]; then kill -CONT "$stalled" 2>/dev/null || true; fi

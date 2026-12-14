@@ -1,10 +1,13 @@
 use crate::{
     Result,
+    process::Deadline,
     ssh::{self, Target},
 };
-use ssh_key::PublicKey;
+use ssh_key::{HashAlg, PublicKey};
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{ChildStdin, ChildStdout, Stdio};
+use std::time::Duration;
 
 const LIMIT: usize = 4 * 1024 * 1024;
 const FILE_SESSION: &str = r#"
@@ -62,76 +65,98 @@ fi
 mv -T -- "$pending" "$file"
 "#;
 
+/// One framed authorized_keys session, bounded even when the server stalls.
 pub(crate) struct KeySession {
-    child: Child,
+    /// Shared deadline for snapshot, replacement and exit status.
+    child: Deadline,
+    /// Consumed once when sending the final decision.
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    /// Consumed by the single snapshot reader.
+    output: Option<ChildStdout>,
 }
 
 impl KeySession {
+    /// Starts a read-only snapshot or a locked compare-and-replace transaction.
     pub(crate) fn start(target: &Target, writable: bool) -> Result<Self> {
         let mut ssh = target.command()?;
         ssh.arg("-T").stdin(Stdio::piped()).stdout(Stdio::piped());
+        ssh::option(&mut ssh, "ConnectTimeout", "8");
         target.destination(&mut ssh);
         ssh.arg(format!(
             "sh -c {} msh-authorized-keys {}",
             quote(FILE_SESSION),
             if writable { "write" } else { "read" }
         ));
-        let mut child = ssh.spawn()?;
-        let output = child.stdout.take().ok_or("missing OpenSSH stdout")?;
-        let input = child.stdin.take();
+        let (child, input, output) =
+            Deadline::spawn(&mut ssh, Duration::from_secs(90), !target.batch)?;
+        let output = output.ok_or("missing OpenSSH stdout")?;
         Ok(Self {
             child,
             input,
-            output: BufReader::new(output),
+            output: Some(output),
         })
     }
 
+    /// Reads one bounded frame without relying on EOF from inherited handles.
     pub(crate) fn snapshot(&mut self) -> Result<Vec<u8>> {
-        let mut header = String::new();
-        self.output.by_ref().take(80).read_line(&mut header)?;
-        let raw_len = header
-            .strip_prefix("msh-keys-v1 ")
-            .and_then(|line| line.strip_suffix('\n'))
-            .ok_or("could not read authorized_keys from remote account")?;
-        let len: usize = raw_len.trim().parse()?;
-        if len > LIMIT {
-            return Err("remote authorized_keys exceeds 4 MiB".into());
-        }
-        let mut bytes = vec![0; len];
-        self.output.read_exact(&mut bytes)?;
-        Ok(bytes)
+        let output = self.output.take().ok_or("snapshot already read")?;
+        Ok(self.child.io(move || {
+            let mut reader = BufReader::new(output);
+            let mut header = String::new();
+            reader.by_ref().take(80).read_line(&mut header)?;
+            let len: usize = header
+                .strip_prefix("msh-keys-v1 ")
+                .and_then(|line| line.strip_suffix('\n'))
+                .and_then(|raw| raw.trim().parse().ok())
+                .ok_or_else(|| {
+                    io::Error::other("could not read authorized_keys from remote account")
+                })?;
+            if len > LIMIT {
+                return Err(io::Error::other("remote authorized_keys exceeds 4 MiB"));
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })?)
     }
 
+    /// Sends the optional replacement and requires confirmation by exit status.
     pub(crate) fn finish(mut self, action: Option<Option<&[u8]>>) -> Result<()> {
-        if let Some(mut input) = self.input.take() {
-            match action {
-                Some(Some(bytes)) => {
-                    if bytes.len() > LIMIT {
-                        return Err("updated authorized_keys exceeds 4 MiB".into());
-                    }
-                    writeln!(input, "replace {}", bytes.len())?;
-                    input.write_all(bytes)?;
-                }
-                Some(None) => input.write_all(b"unchanged\n")?,
-                None => {}
-            }
+        if action.flatten().is_some_and(|bytes| bytes.len() > LIMIT) {
+            return Err("updated authorized_keys exceeds 4 MiB".into());
         }
-        // The helper emits only the framed snapshot. Drain any final bytes before waiting.
-        io::copy(&mut self.output, &mut io::sink())?;
+        let mut input = self.input.take().ok_or("missing OpenSSH stdin")?;
+        if let Some(replacement) = action {
+            let replacement = replacement.map(<[u8]>::to_vec);
+            self.child.io(move || match replacement {
+                Some(bytes) => {
+                    writeln!(input, "replace {}", bytes.len())?;
+                    input.write_all(&bytes)
+                }
+                None => input.write_all(b"unchanged\n"),
+            })?;
+        } else {
+            drop(input);
+        }
         ssh::require_success(self.child.wait()?)
     }
 }
 
-impl Drop for KeySession {
-    fn drop(&mut self) {
-        drop(self.input.take());
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
+/// Reads a complete authenticated snapshot, including the remote exit status.
+pub(crate) fn authorized_keys(target: &Target) -> Result<Vec<u8>> {
+    let mut session = KeySession::start(target, false)?;
+    let snapshot = session.snapshot()?;
+    session.finish(None)?;
+    Ok(snapshot)
+}
+
+/// Fingerprints ordinary authorizations, ignoring comments and CA entries.
+pub(crate) fn fingerprints(data: &[u8]) -> BTreeSet<String> {
+    data.split(|byte| *byte == b'\n')
+        .filter_map(parse_entry)
+        .filter(|(_, authority)| !authority)
+        .map(|(public, _)| public.fingerprint(HashAlg::Sha256).to_string())
+        .collect()
 }
 
 pub(crate) fn modified(original: &[u8], key: &PublicKey, revoke: bool) -> Result<Option<Vec<u8>>> {

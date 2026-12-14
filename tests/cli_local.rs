@@ -1,10 +1,7 @@
 mod common;
-#[cfg(unix)]
 use std::io::Write;
 use std::path::Path;
-#[cfg(unix)]
-use std::process::Stdio;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn msh(profile: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_msh"));
@@ -42,6 +39,80 @@ fn completion_script_does_not_require_a_profile() {
     assert!(result.status.success());
     assert!(result.stderr.is_empty());
     assert!(result.stdout.starts_with(b"function __msh_complete"));
+}
+
+/// Exercises the same dynamic completion endpoint that Clink calls, including
+/// a trailing empty word after the user types a space.
+#[test]
+fn clink_completion_uses_saved_hosts() {
+    let profile = common::profile();
+    let path = profile.path();
+    ok(path, &["h", "add", "staging", "stage.example", "--no-key"]);
+    ok(path, &["h", "u", "add", "staging", "deploy"]);
+    let mut process = msh(path)
+        .args(["__complete", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    process
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"connect\0staging\0\0")
+        .unwrap();
+    let result = process.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        ok(path, &["__complete", "--", "connect", "staging", ""])
+    );
+    assert_eq!(
+        ok(path, &["__complete", "--", "completion", "print", "cm"]),
+        "cmd\n"
+    );
+    assert_eq!(
+        ok(path, &["completion", "cmd"]),
+        ok(path, &["completion", "print", "cmd"])
+    );
+}
+
+/// Verifies that the Windows commands manage the script in the selected Clink profile.
+#[cfg(windows)]
+#[test]
+fn clink_completion_uses_configured_profile() {
+    let profile = common::profile();
+    let clink = profile.path().join("clink");
+    let script = clink.join("msh-completion.lua");
+    let completion = |action| {
+        let output = msh(profile.path())
+            .env("CLINK_PROFILE", &clink)
+            .args(["completion", action, "cmd"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert!(completion("status").contains("completion: disabled"));
+    completion("enable");
+    assert!(completion("status").contains("completion: enabled"));
+    assert!(
+        std::fs::read_to_string(&script)
+            .unwrap()
+            .starts_with("-- >>> msh completion")
+    );
+    completion("disable");
+    assert!(!script.exists());
 }
 
 #[test]
@@ -226,4 +297,44 @@ fn concurrent_mutations_preserve_both_hosts() {
     let listing = ok(path, &["h", "ls"]);
     assert!(listing.contains("first\tfirst.example\t-\t22"));
     assert!(listing.contains("second\tsecond.example\t-\t22"));
+}
+
+/// Plain mode excludes the helper. Temporary trust supports the helper but
+/// never permits clipboard reads or unattended fingerprint enrollment.
+#[test]
+fn plain_and_rescue_options_are_connection_scoped() {
+    let profile = common::profile();
+    let path = profile.path();
+    ok(path, &["h", "add", "lab", "example.test", "--no-key"]);
+    for flag in ["--ssh", "--force"] {
+        fails(
+            path,
+            &["connect", "lab", flag, "--trust"],
+            "cannot be used with",
+        );
+        assert!(
+            ok(path, &["__complete", "--", "lab", "--"])
+                .lines()
+                .any(|v| v == flag)
+        );
+    }
+    fails(
+        path,
+        &["lab", "--ssh", "--remote-package", "unused"],
+        "cannot be used with",
+    );
+    for args in [
+        &[
+            "--non-interactive",
+            "connect",
+            "lab",
+            "--force",
+            "--remote-package",
+            "unused",
+        ][..],
+        &["--non-interactive", "connect", "lab", "--force"][..],
+        &["lab", "--force", "--ssh"][..],
+    ] {
+        fails(path, args, "confirm the server fingerprint");
+    }
 }

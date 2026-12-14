@@ -28,8 +28,9 @@ grep -q '^|1|' "$MSH_SSH_DIR/known_hosts"
 "$msh" h show native | grep -Fq "$fingerprint"
 printf 'When asked for the disposable account password, enter msh-native-fixture.\n'
 "$msh" k install native
-"$msh" h test native --key native
-key="$MSH_SSH_DIR/msh/keys/native/id_ed25519"
+native_id=$("$msh" k show native | awk '/^ID:/ {print $2}')
+"$msh" h test native --key "$native_id"
+key="$MSH_SSH_DIR/msh/keys/$native_id/id_ed25519"
 test "$(stat -c '%a:%u' "$key")" = "600:$(id -u)"
 
 cp "$config" "$work/config-before"
@@ -41,7 +42,7 @@ printf 'get upload.txt %s/download\n' "$work" | sftp -q -b - -F "$config" native
 cmp "$work/upload" "$work/download"
 "$msh" config disable
 cmp "$work/config-before" "$config"
-"$msh" h test native --key native
+"$msh" h test native --key "$native_id"
 
 clipboard_check() {
     sentinel="msh-linux-clipboard-$1"

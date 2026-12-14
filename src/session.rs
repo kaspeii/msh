@@ -1,5 +1,5 @@
 use crate::{
-    Result, permissions,
+    Result, permissions, process,
     remote::quote,
     ssh::{self, Target},
     store::{self, Store},
@@ -22,6 +22,13 @@ const INSTALL: &str = r#"
 set -efu
 umask 077
 home=$HOME/.msh-remote
+if [ "$1" = temporary ]; then
+    case "$2" in ''|*[!0-9a-f]*) exit 1 ;; esac
+    [ "${#2}" -eq 32 ]
+    home=$HOME/.msh-session-$2
+    mkdir -- "$home"
+    trap 'rm -rf -- "$home"' EXIT
+fi
 if [ "$1" != status ]; then
     exec 3<"$HOME"
     flock -x -w 10 3
@@ -56,7 +63,7 @@ case "$1" in
         fi
         rmdir -- "$home/bin" "$home/clients" "$home" 2>/dev/null || true
         ;;
-    install)
+    install|temporary)
         case "$2" in ''|*[!0-9a-f]*) exit 1 ;; esac
         [ "${#2}" -eq 32 ]
         case "$4" in ''|*[!0-9]*) exit 1 ;; esac
@@ -69,12 +76,15 @@ case "$1" in
         chmod 700 -- "$home" "$home/bin" "$home/clients"
         tmp=$(mktemp -d "$home/.install.XXXXXXXX")
         created_links=
+        temporary=no
+        if [ "$1" = temporary ]; then temporary=yes; fi
         cleanup_install() {
             for app in $created_links; do
                 path=$home/bin/$app
                 if [ -L "$path" ] && [ "$(readlink -- "$path")" = msh-remote ]; then rm -- "$path"; fi
             done
             rm -rf -- "$tmp"
+            if [ "$temporary" = yes ]; then rm -rf -- "$home"; fi
         }
         trap cleanup_install EXIT
         head -c 32 > "$tmp/token"
@@ -109,11 +119,13 @@ case "$1" in
         mv -Tf -- "$tmp/token" "$home/clients/$2"
         if ! cmp -s -- "$tmp/binary" "$binary"; then mv -Tf -- "$tmp/binary" "$binary"; fi
         created_links=
+        temporary=no
         ;;
     *) exit 1 ;;
 esac
 "#;
 
+/// Runs bounded helper maintenance, committing local changes only for the same pairing.
 pub(crate) fn lifecycle(
     store: &Store,
     target: &Target,
@@ -121,39 +133,50 @@ pub(crate) fn lifecycle(
     package: Option<&Path>,
 ) -> Result<()> {
     match action {
-        "install" | "update" => install(store, target, package),
+        "install" | "update" => install(store, target, package).map(|_| ()),
         "status" => {
             let mut command = target.command()?;
             command.arg("-T");
             target.destination(&mut command);
-            let output = command.arg(lifecycle_command("status")).output()?;
+            let output = process::capture(
+                command.arg(lifecycle_command("status")),
+                Duration::from_secs(30),
+                !target.batch,
+            )?;
+            if output.timed_out {
+                return Err("remote status timed out".into());
+            }
             match output.status.code() {
-                Some(MISSING) => println!("msh-remote is not installed"),
-                Some(0) if String::from_utf8_lossy(&output.stdout).trim() == VERSION => {
-                    println!("{VERSION}")
-                }
+                Some(MISSING) => crate::output::outln!("msh-remote is not installed")?,
+                Some(0) if output.stdout.trim() == VERSION => crate::output::outln!("{VERSION}")?,
                 Some(0) => {
-                    println!(
+                    crate::output::outln!(
                         "Incompatible msh-remote version: {}",
-                        String::from_utf8_lossy(&output.stdout)
-                            .trim()
-                            .escape_debug()
-                    );
+                        output.stdout.trim().escape_debug()
+                    )?;
                 }
                 _ => {
-                    io::stderr().write_all(&output.stderr)?;
+                    io::stderr().write_all(output.stderr.as_bytes())?;
                     return ssh::require_success(output.status);
                 }
             }
             Ok(())
         }
         "remove" => {
-            let _lock = store.lock()?;
-            target.ensure_current(&store.read_for_write()?)?;
+            let _endpoint = store.endpoint_lock(target)?;
+            target.ensure_current(&store.read()?)?;
+            let previous = read_pairing(store, target)?;
             let mut command = target.command()?;
             command.arg("-T");
             target.destination(&mut command);
-            ssh::require_success(command.arg(lifecycle_command("remove")).status()?)?;
+            let (mut child, _, _) = process::Deadline::spawn(
+                command.arg(lifecycle_command("remove")),
+                Duration::from_secs(90),
+                !target.batch,
+            )?;
+            ssh::require_success(child.wait()?)?;
+            let _lock = store.lock()?;
+            verify_pairing(store, target, previous)?;
             let local = pairing_path(store, target);
             if store::metadata(&local)?.is_some() {
                 std::fs::remove_file(local)?;
@@ -221,7 +244,9 @@ fn read_pairing(store: &Store, target: &Target) -> Result<Option<[u8; 32]>> {
     ))
 }
 
-fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<()> {
+/// Probes the shell before upload. A temporary session never reads, reuses or
+/// persists a normal pairing secret, even when both endpoints share a HOME.
+fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<[u8; 32]> {
     let binary = remote_binary(package)?;
     if binary.len() > 33_554_432
         || binary.get(..6) != Some(b"\x7fELF\x02\x01")
@@ -229,37 +254,92 @@ fn install(store: &Store, target: &Target, package: Option<&Path>) -> Result<()>
     {
         return Err("remote package must be a Linux x86-64 ELF binary up to 32 MiB".into());
     }
-    let _lock = store.lock()?;
-    target.ensure_current(&store.read_for_write()?)?;
-    let secret = match read_pairing(store, target)? {
+    crate::diagnostics::require_shell(target)?;
+    if target.temporary() {
+        target.ensure_current(&store.read()?)?;
+        let secret = wire::random()?;
+        upload(target, &binary, &secret)?;
+        return Ok(secret);
+    }
+    let _endpoint = store.endpoint_lock(target)?;
+    target.ensure_current(&store.read()?)?;
+    let previous = read_pairing(store, target)?;
+    let secret = match previous {
         Some(secret) => secret,
         None => wire::random()?,
     };
-    let client = wire::identity(&secret);
+    upload(target, &binary, &secret)?;
+    let _lock = store.lock()?;
+    verify_pairing(store, target, previous)?;
+    let root = store.pairing_root();
+    store::ensure_directory(&root)?;
+    permissions::managed(&root, true, true)?;
+    store::atomic_write(&pairing_path(store, target), &secret)?;
+    Ok(secret)
+}
+
+/// Refuses to publish a stale local pairing after an acknowledged remote change.
+fn verify_pairing(store: &Store, target: &Target, previous: Option<[u8; 32]>) -> Result<()> {
+    target
+        .ensure_current(&store.read_for_write()?)
+        .map_err(|error| format!("remote helper changed but local target changed: {error}"))?;
+    if read_pairing(store, target)? != previous {
+        return Err(
+            "remote helper changed but local pairing changed concurrently; check remote status"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Transfers a helper and token over stdin, never through command arguments.
+fn upload(target: &Target, binary: &[u8], secret: &[u8; 32]) -> Result<()> {
+    let action = if target.temporary() {
+        "temporary"
+    } else {
+        "install"
+    };
+    let client = wire::identity(secret);
     let mut command = target.command()?;
+    if target.temporary() {
+        ssh::option(&mut command, "ClearAllForwardings", "yes");
+    }
     command.arg("-T").stdin(Stdio::piped());
     target.destination(&mut command);
     command.arg(format!(
         "{} {client} {VERSION} {}",
-        lifecycle_command("install"),
+        lifecycle_command(action),
         binary.len()
     ));
-    let mut child = command.spawn()?;
-    let sent = (|| -> Result<()> {
-        let mut input = child.stdin.take().ok_or("missing OpenSSH stdin")?;
+    let (mut child, input, _) =
+        process::Deadline::spawn(&mut command, Duration::from_secs(90), !target.batch)?;
+    let mut input = input.ok_or("missing OpenSSH stdin")?;
+    let secret = *secret;
+    let binary = binary.to_vec();
+    child.io(move || {
         input.write_all(&secret)?;
-        input.write_all(&binary)?;
-        Ok(())
-    })();
-    let status = child.wait()?;
-    ssh::require_success(status)?;
-    sent?;
-    let root = store.pairing_root();
-    store::ensure_directory(&root)?;
-    permissions::managed(&root, true, true)?;
-    store::atomic_write(&pairing_path(store, target), &secret)
+        input.write_all(&binary)
+    })?;
+    ssh::require_success(child.wait()?)
 }
 
+/// The temporary wrapper stays alive to remove only its own random directory
+/// when the login shell exits. Persistent helpers run directly as before.
+fn session_script(temporary: bool) -> String {
+    if temporary {
+        return r#"set -eu
+dir=$HOME/.msh-session-$1
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+trap 'rm -rf -- "$dir"' EXIT
+"$dir/bin/msh-remote" run "$@""#
+            .to_owned();
+    }
+    format!(
+        r#"binary="$HOME/.msh-remote/bin/msh-remote"; [ -x "$binary" ] || exit {MISSING}; [ "$("$binary" --version)" = {VERSION} ] || exit {INCOMPATIBLE}; exec "$binary" run "$@""#
+    )
+}
+
+/// Opens a clipboard session, pairing persistently only for normal connections.
 pub(crate) fn connect(
     store: &Store,
     target: &Target,
@@ -272,45 +352,30 @@ pub(crate) fn connect(
     }
     #[cfg(not(windows))]
     check_clipboard_backend(trust)?;
-    let mut pairing = read_pairing(store, target)?;
+    let mut pairing = if target.temporary() {
+        None
+    } else {
+        read_pairing(store, target)?
+    };
     let mut installed = false;
     loop {
         if let Some(secret) = pairing {
             let client = wire::identity(&secret);
-            let session = wire::hex(&wire::random::<16>()?);
-            let bridge = Bridge::start(secret, session.clone(), trust)?;
-            let mut command = target.command()?;
-            #[cfg(windows)]
-            let (endpoint, remote_argument) = {
-                // Win32 OpenSSH cannot request remote stream-local forwarding.
-                // Keep the bridge on server loopback; authenticated requests still share that port.
-                let port = 49152 + u16::from_be_bytes(wire::random()?) % 16384;
-                (format!("127.0.0.1:{port}"), format!(" {port}"))
-            };
-            #[cfg(not(windows))]
-            // sshd binds this remote path before the helper can inspect the remote environment.
-            let (endpoint, remote_argument) = (wire::socket_path(&client, &session), "");
-            command.args([
-                "-tt",
-                "-R",
-                &format!("{endpoint}:127.0.0.1:{}", bridge.port),
-            ]);
-            ssh::option(&mut command, "ExitOnForwardFailure", "yes");
-            ssh::option(&mut command, "ServerAliveInterval", "15");
-            ssh::option(&mut command, "ServerAliveCountMax", "3");
-            target.destination(&mut command);
-            let script = format!(
-                "binary=\"$HOME/.msh-remote/bin/msh-remote\"; [ -x \"$binary\" ] || exit {MISSING}; [ \"$(\"$binary\" --version)\" = {VERSION} ] || exit {INCOMPATIBLE}; exec \"$binary\" run \"$@\""
-            );
-            command.arg(format!(
-                "sh -c {} msh-remote {client} {session}{remote_argument}",
-                quote(&script)
-            ));
-            let status = command.status()?;
-            drop(bridge);
+            let result = run_shell(target, secret, &client, trust);
+            if target.temporary()
+                && result
+                    .as_ref()
+                    .map_or(true, |status| matches!(status.code(), None | Some(255)))
+                && cleanup_temporary(target, &client).is_err()
+            {
+                eprintln!(
+                    "msh: could not confirm cleanup of ~/.msh-session-{client} on the temporary server"
+                );
+            }
+            let status = result?;
             match status.code() {
                 Some(MISSING | UNPAIRED) if !installed => {}
-                Some(INCOMPATIBLE) => {
+                Some(INCOMPATIBLE) if !target.temporary() => {
                     return Err("msh-remote version mismatch; use msh host remote update".into());
                 }
                 _ => return ssh::require_success(status),
@@ -318,15 +383,80 @@ pub(crate) fn connect(
         }
         if installed || !offer_install()? {
             return Err(format!(
-                "msh-remote not paired. For ordinary SSH: ssh -p {} {}@{}",
-                target.port, target.user, target.hostname
+                "msh-remote not paired. For ordinary SSH use msh connect {}@{} --ssh{}",
+                target.user,
+                target.alias(),
+                if target.temporary() { " --force" } else { "" }
             )
             .into());
         }
-        install(store, target, package)?;
-        pairing = read_pairing(store, target)?;
+        pairing = Some(install(store, target, package)?);
         installed = true;
     }
+}
+
+/// Holds the local bridge open until the interactive SSH command exits.
+fn run_shell(
+    target: &Target,
+    secret: [u8; 32],
+    client: &str,
+    trust: bool,
+) -> Result<std::process::ExitStatus> {
+    let session = wire::hex(&wire::random::<16>()?);
+    let bridge = Bridge::start(secret, session.clone(), trust)?;
+    let mut command = target.command()?;
+    #[cfg(windows)]
+    let (endpoint, remote_argument) = {
+        // Win32 OpenSSH cannot request remote stream-local forwarding.
+        // Keep the bridge on server loopback; authenticated requests still share that port.
+        let port = 49152 + u16::from_be_bytes(wire::random()?) % 16384;
+        (format!("127.0.0.1:{port}"), format!(" {port}"))
+    };
+    #[cfg(not(windows))]
+    // sshd binds this remote path before the helper can inspect the remote environment.
+    let (endpoint, remote_argument) = (wire::socket_path(client, &session), "");
+    command.args([
+        "-tt",
+        "-R",
+        &format!("{endpoint}:127.0.0.1:{}", bridge.port),
+    ]);
+    ssh::option(&mut command, "ExitOnForwardFailure", "yes");
+    ssh::option(&mut command, "ServerAliveInterval", "15");
+    ssh::option(&mut command, "ServerAliveCountMax", "3");
+    target.destination(&mut command);
+    let script = session_script(target.temporary());
+    command.arg(format!(
+        "sh -c {} msh-remote {client} {session}{remote_argument}",
+        quote(&script)
+    ));
+    let status = process::session_status(&mut command)?;
+    drop(bridge);
+    Ok(status)
+}
+
+/// Forwarding can fail before the remote EXIT trap starts. Retry cleanup only
+/// with the pinned host key and unattended authentication, never another prompt.
+fn cleanup_temporary(target: &Target, client: &str) -> Result<()> {
+    if !wire::valid_id(client, 32) {
+        return Err("invalid temporary client ID".into());
+    }
+    let mut command = target.command()?;
+    ssh::option(&mut command, "BatchMode", "yes");
+    ssh::option(&mut command, "ClearAllForwardings", "yes");
+    command.arg("-T").stdin(Stdio::null());
+    target.destination(&mut command);
+    let script = r#"set -eu
+dir=$HOME/.msh-session-$1
+if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+    rm -f -- "$dir/bin/msh-remote" "$dir/bin/msh-copy" "$dir/bin/msh-paste" "$dir/clients/$1"
+    rmdir -- "$dir/bin" "$dir/clients" "$dir"
+fi"#;
+    command.arg(format!("sh -c {} msh-cleanup {client}", quote(script)));
+    let output = crate::process::capture(&mut command, Duration::from_secs(8), false)?;
+    if output.timed_out {
+        return Err("temporary helper cleanup timed out".into());
+    }
+    ssh::require_success(output.status)
 }
 
 struct Bridge {

@@ -6,6 +6,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Resolves paths in old state and recovery journals. Current IDs have no suffix.
+pub(crate) fn directory(root: &Path, name: &str, number: u32) -> PathBuf {
+    if number == 1 {
+        root.join(name)
+    } else {
+        root.join(format!("{name}@{number}"))
+    }
+}
+
+/// Formats the public identity without a mutable comment.
+pub(crate) fn public_identity(public: &PublicKey) -> Result<String> {
+    Ok(PublicKey::new(public.key_data().clone(), "").to_openssh()?)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum KeyKind {
@@ -44,7 +58,8 @@ impl KeyKind {
         directory.join(self.file_name())
     }
 
-    fn public_file(self, directory: &Path) -> PathBuf {
+    /// Returns the public half's path for this algorithm and pair directory.
+    pub(crate) fn public_file(self, directory: &Path) -> PathBuf {
         directory.join(format!("{}.pub", self.file_name()))
     }
 
@@ -74,6 +89,55 @@ impl KeyKind {
             public_path: self.public_file(directory),
             protected,
         })
+    }
+
+    /// Reads the public identity without prompting. For encrypted OpenSSH files
+    /// this checks the public header only, never the encrypted private payload.
+    pub(crate) fn derive_public(self, directory: &Path) -> Result<PublicKey> {
+        permissions::parents(directory)?;
+        permissions::managed(directory, true, false)?;
+        let private_path = self.private_file(directory);
+        permissions::managed(&private_path, false, true)?;
+        let actual = if let Ok(private) = PrivateKey::read_openssh_file(&private_path) {
+            private.public_key().clone()
+        } else {
+            let mut command = Command::new("ssh-keygen");
+            command
+                .args(["-y", "-P", "", "-f"])
+                .arg(&private_path)
+                .env("SSH_ASKPASS_REQUIRE", "never");
+            let result =
+                crate::process::capture(&mut command, std::time::Duration::from_secs(8), false)?;
+            if result.timed_out || !result.status.success() {
+                return Err("cannot derive the public key without reading the private key; check its format or passphrase".into());
+            }
+            PublicKey::from_openssh(result.stdout.trim_end())?
+        };
+        if Self::from_public(&actual)? != self {
+            return Err("private key algorithm differs from stored metadata".into());
+        }
+        Ok(actual)
+    }
+
+    /// Repairs a missing public file only when the private header matches its ID.
+    pub(crate) fn check_pair(self, directory: &Path, id: &str, repair: bool) -> Result<bool> {
+        let actual = self.derive_public(directory)?;
+        if crate::access::key_id(&actual)? != id {
+            return Err("private key does not match stored ID".into());
+        }
+        let public_path = self.public_file(directory);
+        if repair && store::metadata(&public_path)?.is_none() {
+            let public = format!("{}\n", actual.to_openssh()?);
+            let pending = store::prepare(&public_path, public.as_bytes())?;
+            pending.persist_noclobber(&public_path)?;
+            store::sync_directory(directory)?;
+            return Ok(true);
+        }
+        let expected = self.read_public(directory)?;
+        if actual.key_data() != expected.key_data() {
+            return Err("public key does not match the private key".into());
+        }
+        Ok(false)
     }
 }
 
@@ -282,7 +346,8 @@ pub(crate) fn protect_staging(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn remove_pair(directory: &Path, kind: KeyKind) -> Result<()> {
+/// Checks that retiring this directory can only remove the two managed files.
+pub(crate) fn check_removal(directory: &Path, kind: KeyKind) -> Result<()> {
     permissions::parents(directory)?;
     permissions::managed(directory, true, false)?;
     let private = kind.private_file(directory);
@@ -298,7 +363,13 @@ pub(crate) fn remove_pair(directory: &Path, kind: KeyKind) -> Result<()> {
         }
         permissions::managed(&path, false, path == private)?;
     }
-    for path in [private, public] {
+    Ok(())
+}
+
+/// Removes a managed pair, tolerating a previous interrupted partial removal.
+pub(crate) fn remove_pair(directory: &Path, kind: KeyKind) -> Result<()> {
+    check_removal(directory, kind)?;
+    for path in [kind.private_file(directory), kind.public_file(directory)] {
         if store::metadata(&path)?.is_some() {
             fs::remove_file(path)?;
         }

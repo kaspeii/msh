@@ -16,8 +16,18 @@ mod linux {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn home() -> Result<PathBuf> {
-        Ok(PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?).join(".msh-remote"))
+    /// Select the isolated helper root by executable location so the login
+    /// shell keeps its real HOME, even if its startup files reset PATH.
+    fn home(client: &str) -> Result<PathBuf> {
+        let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?);
+        let temporary = home.join(format!(".msh-session-{client}"));
+        if let Ok(exe) = env::current_exe()
+            && let Some(root) = exe.parent().and_then(Path::parent)
+            && root.file_name() == temporary.file_name()
+        {
+            return Ok(root.to_path_buf());
+        }
+        Ok(home.join(".msh-remote"))
     }
 
     fn print_motd(home: &Path, files: &[&Path], mut output: impl Write) {
@@ -66,7 +76,7 @@ mod linux {
     }
 
     fn client_secret(client: &str) -> Result<[u8; 32]> {
-        let home = home()?;
+        let home = home(client)?;
         let directory = home.join("clients");
         if !directory_is_private(&home) || !directory_is_private(&directory) {
             return Err("invalid permissions on msh-remote directories".into());
@@ -125,7 +135,7 @@ mod linux {
         if client_secret(client).is_err() {
             return Ok(ExitCode::from(UNPAIRED as u8));
         }
-        let home = home()?;
+        let home = home(client)?;
         let socket = wire::socket_path(client, session);
         let owner = fs::metadata(&home)?.uid();
         if port.is_none() {
@@ -224,7 +234,7 @@ mod linux {
             return send_request(stream, &secret, &session, paste, &bytes);
         }
         let path = wire::socket_path(&client, &session);
-        let owner = fs::metadata(home()?)?.uid();
+        let owner = fs::metadata(home(&client)?)?.uid();
         if !private_socket(Path::new(&path), owner) {
             return Err("msh clipboard session is no longer available".into());
         }
@@ -234,6 +244,7 @@ mod linux {
         send_request(stream, &secret, &session, paste, &bytes)
     }
 
+    /// Exchanges a clipboard request and writes paste data to the local pipe.
     fn send_request(
         mut stream: impl Read + Write,
         secret: &[u8; 32],
@@ -250,9 +261,17 @@ mod linux {
             return Err(String::from_utf8_lossy(&response).into_owned().into());
         }
         if paste {
-            io::stdout().write_all(&response)?;
+            write_stdout(&response)?;
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// Writes command output and treats a closed reading pipe as completion.
+    fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+        match io::stdout().lock().write_all(bytes) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
     }
 
     pub fn run() -> ExitCode {
@@ -267,8 +286,9 @@ mod linux {
                 Some("msh-paste") => exchange(true),
                 _ => match args.collect::<Vec<_>>().as_slice() {
                     [version] if version == "--version" => {
-                        println!("{VERSION}");
-                        Ok(ExitCode::SUCCESS)
+                        write_stdout(format!("{VERSION}\n").as_bytes())
+                            .map(|()| ExitCode::SUCCESS)
+                            .map_err(Into::into)
                     }
                     [run, client, session, port @ ..] if run == "run" => (|| {
                         let client = client.to_str().ok_or("invalid client identifier")?;

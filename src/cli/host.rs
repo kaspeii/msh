@@ -3,7 +3,7 @@
 use super::{
     HostAdd, HostCommand, RemoteCommand,
     connect::target,
-    key::{require_key_terminal, require_new_key},
+    key::{archive_installations, require_key_terminal},
     prompt::{Prompt, name},
     table,
 };
@@ -26,7 +26,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                 RemoteCommand::Remove(args) => ("remove", args),
                 RemoteCommand::Status(args) => ("status", args),
             };
-            let host = name(prompt, args.host, "host")?;
+            let host = prompt.required(args.host, "host")?;
             let state = store.read()?;
             let target = target(store, &state, prompt, host, args.user)?;
             if action == "remove"
@@ -40,24 +40,30 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
             session::lifecycle(store, &target, action, args.remote_package.as_deref())
         }
         HostCommand::Add(args) => add_host(store, prompt, args),
-        HostCommand::Test { host, user, key } => {
-            let host = name(prompt, host, "host")?;
+        HostCommand::Test {
+            host,
+            user,
+            key,
+            all,
+        } => {
+            if all {
+                return crate::diagnostics::all(store);
+            }
+            let host = prompt.required(host, "host")?;
             let state = store.read()?;
             let target = target(store, &state, prompt, host, user)?;
             if let Some(key) = key {
-                let key = model::entity_name(&key)?;
-                let kind = state.require_key(&key)?;
-                let directory = store.key_dir(&key);
-                return target.test_key(
+                let key = state.resolve_id(&key)?;
+                let pair = state.kind(&key)?;
+                let directory = state.directory(&store.key_root(), &key);
+                return crate::diagnostics::one(
                     store,
-                    &kind.private_file(&directory),
-                    &kind.read_public(&directory)?,
+                    &state,
+                    &target,
+                    Some((&key, pair, directory)),
                 );
             }
-            let mut command = target.command()?;
-            command.arg("-T");
-            target.destination(&mut command);
-            ssh::require_success(command.arg("true").status()?)
+            crate::diagnostics::one(store, &state, &target, None)
         }
         HostCommand::Trust {
             host,
@@ -92,33 +98,48 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                         .to_owned();
                     [name, host.hostname, user, host.port.to_string()]
                 }),
-            );
+            )?;
             Ok(())
         }
         HostCommand::Show { name: value } => {
             let name = name(prompt, value, "name")?;
             let state = store.read()?;
             let host = state.host(&name)?;
-            println!("Name: {name}");
-            println!("Hostname: {}", host.hostname);
-            println!("Port: {}", host.port);
+            crate::output::outln!("Name: {name}")?;
+            crate::output::outln!("Hostname: {}", host.hostname)?;
+            crate::output::outln!("Port: {}", host.port)?;
             match host.effective_user() {
                 Some((user, DefaultSource::Assigned)) => {
-                    println!("Default user: {user} (assigned)")
+                    crate::output::outln!("Default user: {user} (assigned)")?
                 }
                 Some((user, DefaultSource::OnlyUser)) => {
-                    println!("Default user: {user} (only user)")
+                    crate::output::outln!("Default user: {user} (only user)")?
                 }
-                None => println!("Default user: -"),
+                None => crate::output::outln!("Default user: -")?,
             }
             if host.users.is_empty() {
-                println!("Users: -");
+                crate::output::outln!("Users: -")?;
             } else {
                 let users = host.users.iter().map(String::as_str).collect::<Vec<_>>();
-                println!("Users: {}", users.join(", "));
+                crate::output::outln!("Users: {}", users.join(", "))?;
+            }
+            for (user, ids) in &host.bindings {
+                for (index, id) in ids.iter().enumerate() {
+                    let role = if index == 0 { "primary" } else { "fallback" };
+                    let status = state
+                        .installations
+                        .iter()
+                        .find(|e| e.retired.is_none() && e.matches(id, &name, user))
+                        .map_or("-", |e| e.source.label());
+                    crate::output::outln!(
+                        "Key: {user} {} {} {role} {status}",
+                        state.display_id(id),
+                        state.kind(id)?.label()
+                    )?;
+                }
             }
             for fingerprint in ssh::known_fingerprints(store, host) {
-                println!("Stored server fingerprint: {fingerprint}");
+                crate::output::outln!("Stored server fingerprint: {fingerprint}")?;
             }
             Ok(())
         }
@@ -149,12 +170,26 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                 port
             };
             store.update(|state| {
-                let host = state.host_mut(&name)?;
+                let host = state.host(&name)?;
                 if edit_interactively
                     && (host.hostname != current.hostname || host.port != current.port)
                 {
                     return Err("host endpoint changed while editing; retry the command".into());
                 }
+                if (hostname
+                    .as_ref()
+                    .is_some_and(|value| *value != host.hostname)
+                    || port.is_some_and(|value| value != host.port))
+                    && state
+                        .installations
+                        .iter()
+                        .any(|entry| entry.host == name && entry.retired.is_none())
+                {
+                    return Err(
+                        "forget registered installations before changing the host endpoint".into(),
+                    );
+                }
+                let host = state.host_mut(&name)?;
                 if let Some(hostname) = hostname {
                     host.hostname = hostname;
                 }
@@ -176,11 +211,20 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                     return Err(format!("host '{new}' already exists").into());
                 }
                 let host = state.hosts.remove(&name).ok_or("host disappeared")?;
-                state.hosts.insert(new, host);
+                state.hosts.insert(new.clone(), host);
+                for entry in &mut state.installations {
+                    if entry.host == name && entry.retired.is_none() {
+                        entry.host.clone_from(&new);
+                    }
+                }
                 Ok(())
             })
         }
-        HostCommand::Rm { name: value, yes } => {
+        HostCommand::Rm {
+            name: value,
+            yes,
+            force,
+        } => {
             let name = name(prompt, value, "name")?;
             store.read()?.host(&name)?;
             if !prompt.confirm(yes, format!("Remove host '{name}' and its local users?"))? {
@@ -188,6 +232,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
             }
             store.update(|state| {
                 state.host(&name)?;
+                archive_installations(state, force, |entry| entry.host == name)?;
                 state.hosts.remove(&name);
                 Ok(())
             })
@@ -228,16 +273,17 @@ fn add_host(store: &Store, prompt: Prompt, args: HostAdd) -> Result<()> {
             host.set_default(user.clone())?;
         }
         let key = if generate {
-            require_new_key(state, &name)?;
-            let prepared = PreparedKey::generate(&store.key_root(), &name, args.no_passphrase)?;
-            state.keys.insert(name.clone(), prepared.kind);
-            changes.install = Some((name.clone(), prepared));
-            Some(name.clone())
+            let prepared = PreparedKey::generate(
+                &store.key_root(),
+                &format!("{}@{name}", user.as_deref().unwrap_or_default()),
+                args.no_passphrase,
+            )?;
+            Some(changes.install(state, prepared)?)
         } else {
-            existing
+            existing.map(|id| state.resolve_id(&id)).transpose()?
         };
         if let (Some(key), Some(user)) = (key, user) {
-            state.require_key(&key)?;
+            state.kind(&key)?;
             host.bind(&user, key)?;
         }
         state.hosts.insert(name, host);

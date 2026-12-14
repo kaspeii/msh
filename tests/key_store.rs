@@ -23,39 +23,36 @@ fn ok(profile: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
+/// A comment and host rename leave the ID and physical path unchanged.
 #[test]
-fn v03_and_v14_create_bind_publish_rename_and_remove() {
+fn stable_identity_and_explicit_removal() {
     let profile = common::profile();
     let root = profile.path();
     ok(
         root,
         &["h", "add", "staging", "stage.example", "--no-passphrase"],
     );
-    assert!(ok(root, &["h", "show", "staging"]).contains("root (only user)"));
-    assert_eq!(
-        ok(root, &["h", "u", "show", "staging"]),
-        "USER\tDEFAULT\tKEYS\nroot\tonly user\tstaging\n"
-    );
-    let public = ok(root, &["k", "pub", "staging"]);
-    assert!(public.starts_with("ssh-ed25519 "));
-    assert_eq!(public.lines().count(), 1);
     let show = ok(root, &["k", "show", "staging"]);
+    let id = show.lines().next().unwrap().strip_prefix("ID: ").unwrap();
+    assert_eq!(id.len(), 64);
     assert!(show.contains("Fingerprint: SHA256:"));
-    assert!(show.contains("Account: staging/root"));
-    ok(root, &["k", "rename", "staging", "work"]);
-    assert!(!root.join("keys/staging").exists());
-    assert_eq!(ok(root, &["k", "pub", "work"]), public);
+    assert!(show.contains("Account: root@staging"));
+    let short = &id[..8];
+    assert!(ok(root, &["h", "u", "show", "staging"]).contains(short));
+    let public = ok(root, &["k", "pub", "staging"]);
+    assert_eq!(ok(root, &["k", "pub", short]), public);
+    ok(root, &["k", "comment", short, "New comment"]);
+    ok(root, &["h", "rename", "staging", "prod"]);
+    assert!(ok(root, &["k", "pub", "prod"]).ends_with(" New comment\n"));
     assert!(
         fs::read_to_string(root.join("config"))
             .unwrap()
-            .contains("/keys/work/id_ed25519")
+            .contains(&format!("/keys/{id}/id_ed25519"))
     );
-    let result = msh(root, &["k", "rm", "work", "--yes"]);
-    assert!(!result.status.success());
-    ok(root, &["k", "unbind", "work", "staging"]);
-    ok(root, &["k", "rm", "work", "--yes"]);
-    assert!(!root.join("keys/work").exists());
-    assert!(ok(root, &["h", "ls"]).contains("staging\tstage.example\troot\t22"));
+    assert!(!msh(root, &["k", "rm", short, "--yes"]).status.success());
+    ok(root, &["k", "unbind", "prod"]);
+    ok(root, &["k", "rm", short, "--yes"]);
+    assert!(!root.join("keys").join(id).exists());
 }
 
 /// Exercises automatic host and login selection for local bindings and checks
@@ -77,17 +74,23 @@ fn key_operations_resolve_short_targets_consistently() {
         ],
     );
     ok(path, &["h", "u", "add", "prod", "deploy"]);
+    let id = ok(path, &["k", "ls"])
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
     ok(path, &["k", "unbind", "PROD"]);
-    assert!(!ok(path, &["k", "show", "prod"]).contains("Account:"));
-    ok(path, &["k", "bind", "PROD"]);
-    assert!(ok(path, &["k", "show", "prod"]).contains("Account: prod/alice"));
-    ok(path, &["k", "add", "work", "--no-passphrase"]);
-    ok(path, &["k", "bind", "work", "prod"]);
-    assert!(ok(path, &["k", "show", "work"]).contains("Account: prod/alice"));
-    assert!(ok(path, &["h", "show", "prod"]).contains("Users: alice, deploy\n"));
-    ok(path, &["k", "unbind", "work", "prod"]);
-    assert!(!ok(path, &["k", "show", "work"]).contains("Account:"));
-
+    assert!(!ok(path, &["k", "show", &id]).contains("Account:"));
+    ok(path, &["k", "bind", "PROD", "--key", &id]);
+    assert!(ok(path, &["k", "show", "prod"]).contains("Account: alice@prod"));
+    let other = ok(path, &["k", "add", "--no-passphrase"]);
+    ok(path, &["k", "bind", "prod", "--key", other.trim()]);
+    assert!(ok(path, &["k", "show", other.trim()]).contains("Account: alice@prod"));
+    ok(path, &["k", "unbind", "prod", "--key", other.trim()]);
+    assert!(!ok(path, &["k", "show", other.trim()]).contains("Account:"));
     ok(path, &["h", "u", "default", "prod", "--clear"]);
     for action in ["bind", "unbind", "install", "revoke"] {
         let mut args = vec!["--non-interactive", "k", action, "prod"];
@@ -108,42 +111,47 @@ fn key_operations_resolve_short_targets_consistently() {
 fn v03_import_pair_and_reject_mismatch() {
     let profile = common::profile();
     let root = profile.path();
-    ok(root, &["k", "add", "work", "--no-passphrase"]);
-    ok(root, &["k", "add", "other", "--no-passphrase"]);
-    let private = root.join("keys/work/id_ed25519");
-    let public = root.join("keys/work/id_ed25519.pub");
-    let other = root.join("keys/other/id_ed25519.pub");
-    let bad = msh(
-        root,
-        &[
-            "k",
-            "import",
-            "bad",
-            private.to_str().unwrap(),
-            other.to_str().unwrap(),
-        ],
+    let source = common::profile();
+    let id = ok(source.path(), &["k", "add", "--no-passphrase"]);
+    let other = ok(source.path(), &["k", "add", "--no-passphrase"]);
+    let base = source.path().join("keys").join(id.trim());
+    let private = base.join("id_ed25519");
+    let public = base.join("id_ed25519.pub");
+    let wrong = source
+        .path()
+        .join("keys")
+        .join(other.trim())
+        .join("id_ed25519.pub");
+    assert!(
+        !msh(
+            root,
+            &[
+                "k",
+                "import",
+                private.to_str().unwrap(),
+                wrong.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
     );
-    assert!(!bad.status.success());
-    assert!(!root.join("keys/bad").exists());
-    ok(
-        root,
-        &[
-            "k",
-            "import",
-            "copy",
-            private.to_str().unwrap(),
-            public.to_str().unwrap(),
-        ],
-    );
+    let args = [
+        "k",
+        "import",
+        private.to_str().unwrap(),
+        public.to_str().unwrap(),
+    ];
+    assert_eq!(ok(root, &args), id);
+    assert!(!msh(root, &args).status.success());
     assert_eq!(
-        ok(root, &["k", "pub", "copy"]),
-        ok(root, &["k", "pub", "work"])
+        ok(root, &["k", "pub", id.trim()]),
+        ok(source.path(), &["k", "pub", id.trim()])
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            fs::metadata(root.join("keys/copy/id_ed25519"))
+            fs::metadata(root.join("keys").join(id.trim()).join("id_ed25519"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -161,19 +169,20 @@ fn v03_change_passphrase_preserves_public_key() {
 
     let profile = common::profile();
     let root = profile.path();
-    ok(root, &["k", "add", "work", "--no-passphrase"]);
-    let public = ok(root, &["k", "pub", "work"]);
+    let id = ok(root, &["k", "add", "--no-passphrase"]);
+    let public = ok(root, &["k", "pub", id.trim()]);
     let mut process = Command::new("timeout")
         .args([
             "15",
             "script",
             "-qe",
             "-c",
-            "\"$MSH_TEST_BINARY\" k passphrase work",
+            "\"$MSH_TEST_BINARY\" k passphrase $MSH_TEST_ID",
             "/dev/null",
         ])
         .env("MSH_TEST_BINARY", env!("CARGO_BIN_EXE_msh"))
         .env("MSH_STATE_DIR", root)
+        .env("MSH_TEST_ID", id.trim())
         .env("TERM", "xterm")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -197,8 +206,8 @@ fn v03_change_passphrase_preserves_public_key() {
         String::from_utf8_lossy(&transcript),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(ok(root, &["k", "pub", "work"]), public);
-    assert!(ok(root, &["k", "show", "work"]).contains("Passphrase: protected"));
+    assert_eq!(ok(root, &["k", "pub", id.trim()]), public);
+    assert!(ok(root, &["k", "show", id.trim()]).contains("Passphrase: protected"));
 }
 
 #[test]
@@ -210,7 +219,7 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
         &["h", "add", "staging", "stage.example", "--no-passphrase"],
     );
     let old_config = fs::read_to_string(root.join("config")).unwrap();
-    ok(root, &["k", "rename", "staging", "work"]);
+    let id = ok(root, &["k", "show", "staging"]).lines().next().unwrap()[4..].to_string();
     fs::create_dir(root.join("keys/staging")).unwrap();
     #[cfg(unix)]
     {
@@ -219,7 +228,7 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
     }
     for file in ["id_ed25519", "id_ed25519.pub"] {
         fs::copy(
-            root.join("keys/work").join(file),
+            root.join("keys").join(&id).join(file),
             root.join("keys/staging").join(file),
         )
         .unwrap();
@@ -233,7 +242,7 @@ fn v04_recovery_uses_the_canonical_state_and_known_stale_paths() {
     fs::write(root.join("keys/user-notes"), "keep").unwrap();
     ok(root, &["h", "edit", "staging", "--port", "2222"]);
     let config = fs::read_to_string(root.join("config")).unwrap();
-    assert!(config.contains("/keys/work/id_ed25519"));
+    assert!(config.contains(&format!("/keys/{id}/id_ed25519")));
     assert!(config.contains("Port 2222"));
     assert!(!root.join("keys/staging").exists());
     assert!(!root.join("recovery.toml").exists());
@@ -269,7 +278,7 @@ fn v03_rejects_writable_parents_and_exposed_private_key() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = common::profile();
     let root = sandbox.path().join("profile");
-    ok(&root, &["k", "add", "work", "--no-passphrase"]);
+    let id = ok(&root, &["k", "add", "--no-passphrase"]);
     let chmod =
         |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     chmod(sandbox.path(), 0o777);
@@ -278,8 +287,8 @@ fn v03_rejects_writable_parents_and_exposed_private_key() {
     chmod(&root.join("config"), 0o666);
     assert!(!msh(&root, &["k", "ls"]).status.success());
     chmod(&root.join("config"), 0o600);
-    chmod(&root.join("keys/work/id_ed25519"), 0o644);
-    assert!(!msh(&root, &["k", "show", "work"]).status.success());
+    chmod(&root.join("keys").join(id.trim()).join("id_ed25519"), 0o644);
+    assert!(!msh(&root, &["k", "show", id.trim()]).status.success());
 }
 
 #[cfg(unix)]

@@ -1,21 +1,25 @@
-//! Manages local SSH keys, account assignments, and remote authorization.
-
+//! Account-first key commands and explicit management of independent local pairs.
+mod registry;
 use super::{
     KeyCommand,
-    connect::{select_user, target},
-    prompt::{Prompt, name},
+    connect::{resolve_account, target},
+    prompt::Prompt,
     table,
 };
 use crate::{
     Result,
+    access::key_id,
     keys::{self, PreparedKey},
-    model, remote,
-    ssh::Target,
-    store::Store,
+    model::State,
+    output::outln,
+    remote,
+    store::{self, Store},
 };
+pub(super) use registry::archive_installations;
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Prevents passphrase prompts in unattended generation.
 pub(super) fn require_key_terminal(prompt: Prompt, no_passphrase: bool) -> Result<()> {
     if !no_passphrase && !prompt.available {
         return Err("key generation requires a terminal or explicit --no-passphrase".into());
@@ -23,262 +27,289 @@ pub(super) fn require_key_terminal(prompt: Prompt, no_passphrase: bool) -> Resul
     Ok(())
 }
 
-pub(super) fn require_new_key(state: &model::State, name: &str) -> Result<()> {
-    if state.keys.contains_key(name) {
-        return Err(format!("key '{name}' already exists").into());
+/// Resolves explicit IDs or the first binding of a saved account.
+fn selected(state: &State, host: &str, user: &str, key: Option<&str>) -> Result<String> {
+    match key {
+        Some(id) => state.resolve_id(id),
+        None => state.primary(host, user),
     }
-    Ok(())
 }
 
-/// Runs key management commands against the active profile and contacts the
-/// remote account for operations on its authorized_keys file.
+/// Accepts an ID or account for local inspection. Disambiguate hex host aliases
+/// with USER@HOST, never by silently preferring a different key.
+fn reference(state: &State, prompt: Prompt, value: &str) -> Result<String> {
+    if value.contains('@') || state.hosts.contains_key(&value.to_ascii_lowercase()) {
+        if state
+            .ids(true)
+            .iter()
+            .any(|id| id.starts_with(&value.to_ascii_lowercase()))
+        {
+            return Err("ambiguous host and key ID, use USER@HOST or a longer ID".into());
+        }
+        let (host, user) = resolve_account(state, prompt, value, None)?;
+        state.primary(&host, &user)
+    } else {
+        state.resolve_id(value)
+    }
+}
+
+/// Verifies that a public file still belongs to the selected immutable identity.
+fn public(store: &Store, state: &State, id: &str) -> Result<ssh_key::PublicKey> {
+    let key = state
+        .kind(id)?
+        .read_public(&state.directory(&store.key_root(), id))?;
+    if key_id(&key)? != id {
+        return Err("public key does not match stored ID".into());
+    }
+    Ok(key)
+}
+
+/// Publishes a new unbound pair and prints its complete machine-readable ID.
+fn save(store: &Store, prepare: impl FnOnce() -> Result<PreparedKey>) -> Result<()> {
+    let id = store.transact(|state, changes| changes.install(state, prepare()?))?;
+    outln!("{id}")
+}
+
+/// Dispatches local and remote operations, keeping remote changes explicit.
 pub(super) fn run(store: &Store, prompt: Prompt, command: KeyCommand) -> Result<()> {
     match command {
         KeyCommand::Authorized { host, user } => {
-            let host = name(prompt, host, "host")?;
+            let host = prompt.required(host, "host")?;
             let state = store.read()?;
             let target = target(store, &state, prompt, host, user)?;
-            let mut session = remote::KeySession::start(&target, false)?;
-            let contents = session.snapshot()?;
-            session.finish(None)?;
-            io::stdout().write_all(&contents)?;
-            Ok(())
-        }
-        KeyCommand::Bind { key, host, user } => {
-            mutate_binding(store, prompt, key, host, user, true)
-        }
-        KeyCommand::Unbind { key, host, user } => {
-            mutate_binding(store, prompt, key, host, user, false)
+            crate::output::checked(
+                io::stdout()
+                    .lock()
+                    .write_all(&remote::authorized_keys(&target)?),
+            )
         }
         KeyCommand::Add {
-            name: key,
+            comment,
             no_passphrase,
         } => {
-            let key = name(prompt, key, "key")?;
             require_key_terminal(prompt, no_passphrase)?;
-            store.transact(|state, changes| {
-                require_new_key(state, &key)?;
-                let prepared = PreparedKey::generate(&store.key_root(), &key, no_passphrase)?;
-                state.keys.insert(key.clone(), prepared.kind);
-                changes.install = Some((key, prepared));
-                Ok(())
+            check_comment(&comment)?;
+            save(store, || {
+                PreparedKey::generate(&store.key_root(), &comment, no_passphrase)
             })
         }
-        KeyCommand::Import {
-            name: key,
-            private,
-            public,
-        } => {
-            let key = name(prompt, key, "key")?;
+        KeyCommand::Import { private, public } => {
             let private = prompt.required(private, "private key path")?;
             let public = prompt.required(public, "public key path")?;
-            store.transact(|state, changes| {
-                require_new_key(state, &key)?;
-                let prepared = PreparedKey::import(
+            save(store, || {
+                PreparedKey::import(
                     &store.key_root(),
                     Path::new(&private),
                     Path::new(&public),
                     prompt.available,
-                )?;
-                state.keys.insert(key.clone(), prepared.kind);
-                changes.install = Some((key, prepared));
-                Ok(())
+                )
+            })
+        }
+        KeyCommand::Regen {
+            account,
+            no_passphrase,
+        } => {
+            require_key_terminal(prompt, no_passphrase)?;
+            let raw = prompt.required(account, "account")?;
+            let (host, user) = resolve_account(&store.read()?, prompt, &raw, None)?;
+            let account = format!("{user}@{host}");
+            let (new, previous) = store.transact(|state, changes| {
+                state.host(&host)?.require_user(&user)?;
+                let pair = PreparedKey::generate(&store.key_root(), &account, no_passphrase)?;
+                let id = changes.install(state, pair)?;
+                let account = state.host_mut(&host)?;
+                let old = account
+                    .bindings
+                    .get(&user)
+                    .and_then(|ids| ids.first())
+                    .cloned();
+                account.bind_ordered(&user, id.clone(), true)?;
+                Ok((id, old))
+            })?;
+            outln!(
+                "Account: {account}\nGenerated: {new}\nPrevious: {}\nRemote authorizations have not been changed.",
+                previous.as_deref().unwrap_or("-")
+            )
+        }
+        KeyCommand::Bind {
+            primary,
+            key,
+            from,
+            host,
+            user,
+        } => {
+            let state = store.read()?;
+            let (host, user) =
+                resolve_account(&state, prompt, &prompt.required(host, "host")?, user)?;
+            let id = if let Some(source) = from {
+                let (alias, login) = resolve_account(&state, prompt, &source, None)?;
+                state.primary(&alias, &login)?
+            } else {
+                state.resolve_id(&prompt.required(key, "--key or --from")?)?
+            };
+            store.update(|state| {
+                state.kind(&id)?;
+                state.host_mut(&host)?.bind_ordered(&user, id, primary)
+            })
+        }
+        KeyCommand::Unbind { key, host, user } => {
+            let (host, user) = resolve_account(
+                &store.read()?,
+                prompt,
+                &prompt.required(host, "host")?,
+                user,
+            )?;
+            store.update(|state| {
+                let id = selected(state, &host, &user, key.as_deref())?;
+                state.host_mut(&host)?.unbind(&user, &id)
             })
         }
         KeyCommand::Install { key, host, user } => {
-            mutate_remote(store, prompt, key, host, user, None)
+            registry::authorize(store, prompt, key, host, user, registry::Edit::Install)
         }
         KeyCommand::Revoke {
             key,
             host,
             user,
             yes,
-        } => mutate_remote(store, prompt, key, host, user, Some(yes)),
+        } => registry::authorize(
+            store,
+            prompt,
+            key,
+            host,
+            user,
+            registry::Edit::Revoke { yes },
+        ),
+        KeyCommand::Installations { id } => registry::list(store, id),
+        KeyCommand::Record { key, host, user } => {
+            registry::record(store, prompt, key, host, user, false, None)
+        }
+        KeyCommand::Forget {
+            key,
+            host,
+            user,
+            endpoint,
+        } => registry::record(store, prompt, key, host, user, true, endpoint),
+        KeyCommand::Sync { host, user, all } => registry::sync(store, prompt, host, user, all),
         KeyCommand::Ls => {
             let state = store.read()?;
+            let mut rows = Vec::new();
+            for (id, kind) in &state.keys {
+                let accounts = state.bound_accounts(id);
+                let installed = state
+                    .installations
+                    .iter()
+                    .filter(|e| e.key == *id && e.retired.is_none())
+                    .map(|e| format!("{}@{}", e.user, e.host))
+                    .collect::<Vec<_>>();
+                let comment = public(store, &state, id).map_or_else(
+                    |_| "<unavailable>".into(),
+                    |p| p.comment().escape_debug().to_string(),
+                );
+                rows.push([
+                    state.display_id(id).to_owned(),
+                    kind.label().into(),
+                    comment,
+                    accounts.join(", "),
+                    installed.join(", "),
+                ]);
+            }
             table(
-                ["NAME", "ALGORITHM", "ACCOUNTS"],
-                state.keys.iter().map(|(name, kind)| {
-                    let accounts = state.bound_accounts(name);
-                    let accounts = if accounts.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        accounts.join(", ")
-                    };
-                    [name.clone(), kind.label().to_owned(), accounts]
-                }),
-            );
-            Ok(())
+                ["ID", "ALGORITHM", "COMMENT", "BOUND TO", "INSTALLED ON"],
+                rows,
+            )
         }
-        KeyCommand::Show { name: key } => {
-            let key = name(prompt, key, "key")?;
-            let _lock = store.lock()?;
+        KeyCommand::Show { target } => {
+            let raw = prompt.required(target, "account or ID")?;
             let state = store.read()?;
-            let kind = state.require_key(&key)?;
-            let info = kind.read_info(&store.key_dir(&key))?;
-            println!("Name: {key}");
-            println!("Algorithm: {}", kind.label());
-            println!("Fingerprint: {}", info.fingerprint);
-            println!("Comment: {}", info.comment.escape_debug());
+            let id = reference(&state, prompt, &raw)?;
+            public(store, &state, &id)?;
+            let kind = state.kind(&id)?;
+            let info = kind.read_info(&state.directory(&store.key_root(), &id))?;
+            outln!(
+                "ID: {id}\nAlgorithm: {}\nFingerprint: {}\nComment: {}",
+                kind.label(),
+                info.fingerprint,
+                info.comment.escape_debug()
+            )?;
             if let Some(protected) = info.protected {
-                println!(
+                outln!(
                     "Passphrase: {}",
                     if protected { "protected" } else { "none" }
-                );
+                )?;
             }
-            println!("Private key: {}", info.private_path.display());
-            println!("Public key: {}", info.public_path.display());
-            for account in state.bound_accounts(&key) {
-                println!("Account: {account}");
+            outln!(
+                "Private key: {}\nPublic key: {}",
+                info.private_path.display(),
+                info.public_path.display()
+            )?;
+            for account in state.bound_accounts(&id) {
+                outln!("Account: {account}")?;
             }
             Ok(())
         }
-        KeyCommand::Pub { name: key } => {
-            let key = name(prompt, key, "key")?;
+        KeyCommand::Pub { target } => {
+            let state = store.read()?;
+            let id = reference(&state, prompt, &prompt.required(target, "account or ID")?)?;
+            outln!("{}", public(store, &state, &id)?.to_openssh()?)
+        }
+        KeyCommand::Comment { target, comment } => {
+            check_comment(&comment)?;
+            let id = reference(&store.read()?, prompt, &target)?;
             let _lock = store.lock()?;
-            let public = store
-                .read()?
-                .require_key(&key)?
-                .read_public(&store.key_dir(&key))?;
-            println!("{}", public.to_openssh()?);
-            Ok(())
+            let state = store.read_for_write()?;
+            let mut key = public(store, &state, &id)?;
+            key.set_comment(comment);
+            let path = state
+                .kind(&id)?
+                .public_file(&state.directory(&store.key_root(), &id));
+            store::atomic_write(&path, format!("{}\n", key.to_openssh()?).as_bytes())
         }
-        KeyCommand::Passphrase { name: key } => {
-            let key = name(prompt, key, "key")?;
+        KeyCommand::Passphrase { target } => {
             if !prompt.available {
                 return Err("changing a passphrase requires an interactive terminal".into());
             }
+            let id = reference(
+                &store.read()?,
+                prompt,
+                &prompt.required(target, "account or ID")?,
+            )?;
             let _lock = store.lock()?;
-            let kind = store.read_for_write()?.require_key(&key)?;
-            keys::change_passphrase(&store.key_root(), &store.key_dir(&key), kind)
+            let state = store.read_for_write()?;
+            public(store, &state, &id)?;
+            keys::change_passphrase(
+                &store.key_root(),
+                &state.directory(&store.key_root(), &id),
+                state.kind(&id)?,
+            )
         }
-        KeyCommand::Rename { name: key, new } => {
-            let key = name(prompt, key, "key")?;
-            let new = name(prompt, new, "new key name")?;
-            store.transact(|state, changes| {
-                let kind = state.require_key(&key)?;
-                if key == new {
-                    return Ok(());
-                }
-                require_new_key(state, &new)?;
-                let prepared =
-                    PreparedKey::duplicate(&store.key_root(), &store.key_dir(&key), kind)?;
-                for keys in state
-                    .hosts
-                    .values_mut()
-                    .flat_map(|host| host.bindings.values_mut())
-                {
-                    if keys.remove(&key) {
-                        keys.insert(new.clone());
-                    }
-                }
-                state.keys.remove(&key);
-                state.keys.insert(new.clone(), kind);
-                changes.install = Some((new, prepared));
-                changes.retire = Some((key, kind));
-                Ok(())
-            })
-        }
-        KeyCommand::Rm { name: key, yes } => {
-            let key = name(prompt, key, "key")?;
-            store.read()?.require_key(&key)?;
-            if !prompt.confirm(yes, format!("Remove key '{key}' from this machine?"))? {
+        KeyCommand::Rm { id, yes, force } => {
+            let id = store.read()?.resolve_id(&prompt.required(id, "key ID")?)?;
+            if !prompt.confirm(yes, format!("Remove key '{id}' from this machine?"))? {
                 return Err("cancelled".into());
             }
             store.transact(|state, changes| {
-                let kind = state.require_key(&key)?;
-                let accounts = state.bound_accounts(&key);
+                let kind = state.kind(&id)?;
+                let accounts = state.bound_accounts(&id);
                 if !accounts.is_empty() {
                     return Err(format!(
-                        "unbind '{key}' from {} before removing it",
+                        "unbind '{id}' from {} before removing it",
                         accounts.join(", ")
                     )
                     .into());
                 }
-                state.keys.remove(&key);
-                changes.retire = Some((key, kind));
+                archive_installations(state, force, |e| e.key == id)?;
+                changes.remove(state, id, kind);
                 Ok(())
             })
         }
     }
 }
 
-/// Resolves the account for a key operation. An omitted host defaults to the
-/// key's name when that alias exists. Login selection follows the SSH target rules.
-fn resolve_key_account(
-    state: &model::State,
-    prompt: Prompt,
-    key: &str,
-    host: Option<String>,
-    user: Option<String>,
-) -> Result<(String, String)> {
-    let host = match host {
-        None if state.hosts.contains_key(key) => key.to_owned(),
-        host => name(prompt, host, "host")?,
-    };
-    let user = select_user(state.host(&host)?, prompt, user)?;
-    Ok((host, user))
-}
-
-/// Resolves the login before taking the write lock, then adds or removes the
-/// local assignment against the current profile.
-fn mutate_binding(
-    store: &Store,
-    prompt: Prompt,
-    key: Option<String>,
-    host: Option<String>,
-    user: Option<String>,
-    bind: bool,
-) -> Result<()> {
-    let key = name(prompt, key, "key")?;
-    let (host, user) = resolve_key_account(&store.read()?, prompt, &key, host, user)?;
-    store.update(|state| {
-        if bind {
-            state.require_key(&key)?;
-            state.host_mut(&host)?.bind(&user, key)
-        } else {
-            state.host_mut(&host)?.unbind(&user, &key)
-        }
-    })
-}
-
-/// Resolves the account and edits its authorized_keys over SSH. Revocation
-/// requires confirmation, supplied through the terminal or the --yes flag.
-fn mutate_remote(
-    store: &Store,
-    prompt: Prompt,
-    key: Option<String>,
-    host: Option<String>,
-    user: Option<String>,
-    revoke: Option<bool>,
-) -> Result<()> {
-    let key = name(prompt, key, "key")?;
-    let state = store.read()?;
-    let kind = state.require_key(&key)?;
-    if revoke == Some(false) && !prompt.available {
-        return Err("key revoke requires --yes outside an interactive terminal".into());
+/// Public comments must never introduce additional authorized_keys lines.
+fn check_comment(value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err("key comment must be a single line without control characters".into());
     }
-    let (host, user) = resolve_key_account(&state, prompt, &key, host, user)?;
-    let target = Target::new(store, &state, host, user, !prompt.available)?;
-    let public = kind.read_public(&store.key_dir(&key))?;
-    let mut session = remote::KeySession::start(&target, true)?;
-    let before = session.snapshot()?;
-    let changed = remote::modified(&before, &public, revoke.is_some())?;
-    if let Some(yes) = revoke
-        && changed.is_some()
-    {
-        if remote::ordinary_keys(changed.as_deref().unwrap_or_default()) == 0 {
-            eprintln!("This would remove the last ordinary key in this account's authorized_keys.");
-        }
-        if !prompt.confirm(
-            yes,
-            format!(
-                "Revoke '{key}' from {}@{}:{}?",
-                target.user, target.hostname, target.port
-            ),
-        )? {
-            return Err("cancelled".into());
-        }
-    }
-    session.finish(Some(changed.as_deref()))
+    Ok(())
 }

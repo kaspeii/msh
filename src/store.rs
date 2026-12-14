@@ -10,6 +10,8 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod health;
+
 pub(crate) struct Store {
     root: PathBuf,
     ssh_directory: Option<PathBuf>,
@@ -70,16 +72,55 @@ pub(crate) fn account_home() -> Result<PathBuf> {
     }
 }
 
+/// Filesystem changes committed alongside canonical state by a store transaction.
 #[derive(Default)]
 pub(crate) struct Changes {
-    pub(crate) install: Option<(String, PreparedKey)>,
-    pub(crate) retire: Option<(String, KeyKind)>,
+    installs: Vec<(String, PreparedKey)>,
+    retire: Vec<Cleanup>,
 }
 
+impl Changes {
+    /// Registers a staged pair by digest. Publication waits for a durable journal.
+    pub(crate) fn install(&mut self, state: &mut State, key: PreparedKey) -> Result<String> {
+        let id = crate::access::key_id(&key.kind.read_public(key.dir.path())?)?;
+        if state.keys.contains_key(&id) {
+            return Err(format!("key {id} already exists").into());
+        }
+        state.keys.insert(id.clone(), key.kind);
+        self.installs.push((id.clone(), key));
+        Ok(id)
+    }
+
+    /// Removes a validated local ID, scheduling cleanup of its actual directory.
+    pub(crate) fn remove(&mut self, state: &mut State, id: String, kind: KeyKind) {
+        state.keys.remove(&id);
+        let (name, number) = state.legacy.remove(&id).unwrap_or((id, 1));
+        self.retire(name, number, kind);
+    }
+
+    /// Retires a pair only after canonical state no longer refers to it.
+    fn retire(&mut self, name: String, number: u32, kind: KeyKind) {
+        self.retire.push(Cleanup { name, number, kind });
+    }
+}
+
+/// Pair eligible for cleanup if it is absent from canonical state.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cleanup {
+    name: String,
+    number: u32,
+    kind: KeyKind,
+}
+
+/// Durable rollback and cleanup information, including journals from version 1.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Recovery {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cleanup: BTreeMap<String, KeyKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    generations: Vec<Cleanup>,
 }
 
 impl Store {
@@ -119,11 +160,13 @@ impl Store {
                 }
             }
             // Sudo metadata is only a hint for diagnostics, never an identity source.
-            if rustix::process::geteuid().is_root()
-                && std::env::var("SUDO_UID").is_ok_and(|value| value.parse::<u32>().is_ok())
+            if std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|uid| uid != rustix::process::geteuid().as_raw())
             {
                 eprintln!(
-                    "Warning: running as root. Using msh profile {}.",
+                    "Warning: sudo changed the effective user. Using msh profile {}.",
                     root.display()
                 );
             }
@@ -148,8 +191,9 @@ impl Store {
         self.root.join("keys")
     }
 
-    pub(crate) fn key_dir(&self, name: &str) -> PathBuf {
-        self.key_root().join(name)
+    /// Resolves legacy paths used in pending cleanup and migration.
+    fn generation_dir(&self, name: &str, number: u32) -> PathBuf {
+        keys::directory(&self.key_root(), name, number)
     }
 
     pub(crate) fn pairing_root(&self) -> PathBuf {
@@ -170,6 +214,8 @@ impl Store {
         Ok(self.snapshot()?.0)
     }
 
+    /// Treats a missing state as a fresh profile only when no managed data survives.
+    /// Recovery must never use an empty key set to interpret an existing journal.
     fn snapshot(&self) -> Result<(State, Option<String>)> {
         if metadata(&self.root)?.is_none() {
             return Ok((State::default(), None));
@@ -184,13 +230,29 @@ impl Store {
         }
         let state_path = self.root.join("state.toml");
         if metadata(&state_path)?.is_none() {
-            return Ok((State::default(), None));
+            let empty = State::default();
+            let mut remains = metadata(&self.root.join("recovery.toml"))?.is_some();
+            for path in [self.key_root(), self.pairing_root()] {
+                if metadata(&path)?.is_some() {
+                    permissions::managed(&path, true, false)?;
+                    remains |= fs::read_dir(path)?.next().transpose()?.is_some();
+                }
+            }
+            if let Some(config) = read_optional(&self.root.join("config"))? {
+                remains |= config != integration::render(&empty, &self.root)?;
+            }
+            if remains {
+                return Err(
+                    "state.toml is missing but managed data remains; restore state from a backup"
+                        .into(),
+                );
+            }
+            return Ok((empty, None));
         }
         permissions::managed(&state_path, false, false)?;
         let text = fs::read_to_string(&state_path)?;
-        let state: State = toml::from_str(&text)
+        let state = State::parse(&text, &self.key_root())
             .map_err(|error| format!("cannot read {}: {error}", state_path.display()))?;
-        state.validate()?;
         Ok((state, Some(text)))
     }
 
@@ -198,40 +260,94 @@ impl Store {
         self.transact(|state, _| change(state))
     }
 
+    /// Stages state and projection, records cleanup, and publishes prepared
+    /// pairs before the state that references them. The journal spans crashes.
     pub(crate) fn transact<T>(
         &self,
         change: impl FnOnce(&mut State, &mut Changes) -> Result<T>,
     ) -> Result<T> {
         let _lock = self.lock()?;
+        self.transact_locked(change)
+    }
+
+    /// Commits under an existing exclusive profile lock, including config repair.
+    fn transact_locked<T>(
+        &self,
+        change: impl FnOnce(&mut State, &mut Changes) -> Result<T>,
+    ) -> Result<T> {
         let (mut state, previous) = self.snapshot()?;
         self.recover(&state)?;
         let state_path = self.root.join("state.toml");
+        // The callback may stage private files before the journal exists. Establish
+        // a durable empty rollback state first, without replacing an external edit.
+        let previous = match previous {
+            Some(text) => text,
+            None => {
+                let initial = toml::to_string_pretty(&state)?;
+                prepare(&state_path, initial.as_bytes())?.persist_noclobber(&state_path)?;
+                sync_directory(&self.root)?;
+                initial
+            }
+        };
         let mut changes = Changes::default();
         let result = change(&mut state, &mut changes)?;
         state.validate()?;
+        // Stage legacy copies only after the operation has read its original inputs.
+        // Journal both paths so rollback always follows the durable state version.
+        for (id, (name, number)) in std::mem::take(&mut state.legacy) {
+            let Some(&kind) = state.keys.get(&id) else {
+                continue;
+            };
+            if id == name && number == 1 {
+                continue;
+            }
+            let source = self.generation_dir(&name, number);
+            let staged = PreparedKey::duplicate(&self.key_root(), &source, kind)?;
+            staged.kind.check_pair(staged.dir.path(), &id, false)?;
+            changes.installs.push((id, staged));
+            changes.retire(name, number, kind);
+        }
         self.check_active_config_conflicts(&state)?;
         let projection = integration::render(&state, &self.root)?;
         let config_path = self.root.join("config");
         let recovery_path = self.root.join("recovery.toml");
         let pending_state = prepare(&state_path, toml::to_string_pretty(&state)?.as_bytes())?;
         let pending_config = prepare(&config_path, projection.as_bytes())?;
-        let mut recovery = Recovery::default();
-        if let Some((name, key)) = &changes.install {
-            if metadata(&self.key_dir(name))?.is_some() {
+        let mut recovery = Recovery {
+            generations: changes.retire,
+            ..Recovery::default()
+        };
+        for entry in &recovery.generations {
+            let directory = self.generation_dir(&entry.name, entry.number);
+            if metadata(&directory)?.is_some() {
+                keys::check_removal(&directory, entry.kind)?;
+            }
+        }
+        for (name, key) in &changes.installs {
+            if metadata(&self.key_root().join(name))?.is_some() {
                 return Err(format!("key directory '{name}' already exists").into());
             }
-            recovery.cleanup.insert(name.clone(), key.kind);
+            recovery.generations.push(Cleanup {
+                name: name.clone(),
+                number: 1,
+                kind: key.kind,
+            });
+            OpenOptions::new()
+                .write(true)
+                .open(key.kind.private_file(key.dir.path()))?
+                .sync_all()?;
+            OpenOptions::new()
+                .write(true)
+                .open(key.kind.public_file(key.dir.path()))?
+                .sync_all()?;
+            sync_directory(key.dir.path())?;
         }
-        if let Some((name, kind)) = changes.retire {
-            recovery.cleanup.insert(name, kind);
-        }
-        if read_optional(&state_path)? != previous {
+        if read_optional(&state_path)?.as_ref() != Some(&previous) {
             return Err("state changed outside msh; retry the operation".into());
         }
         atomic_write(&recovery_path, toml::to_string(&recovery)?.as_bytes())?;
-        if let Some((name, key)) = changes.install {
-            sync_directory(key.dir.path())?;
-            fs::rename(key.dir.path(), self.key_dir(&name))?;
+        for (name, key) in changes.installs {
+            fs::rename(key.dir.path(), self.key_root().join(name))?;
             sync_directory(&self.key_root())?;
         }
         persist(pending_state, &state_path)?;
@@ -241,13 +357,28 @@ impl Store {
         Ok(result)
     }
 
+    /// Restores the derived config and reconciles a pending journal with state.
     fn recover(&self, state: &State) -> Result<()> {
         let recovery = read_optional(&self.root.join("recovery.toml"))?
             .map(|text| toml::from_str::<Recovery>(&text))
             .transpose()?;
         if let Some(recovery) = &recovery {
-            for name in recovery.cleanup.keys() {
-                if crate::model::entity_name(name)? != *name {
+            // Before retiring legacy originals, validate published replacements.
+            for entry in &recovery.generations {
+                if entry.number == 1
+                    && let Some(kind) = state.keys.get(&entry.name)
+                    && !state.legacy.contains_key(&entry.name)
+                {
+                    kind.check_pair(&self.key_root().join(&entry.name), &entry.name, false)?;
+                }
+            }
+            for (name, number) in recovery.cleanup.keys().map(|name| (name, 1)).chain(
+                recovery
+                    .generations
+                    .iter()
+                    .map(|entry| (&entry.name, entry.number)),
+            ) {
+                if crate::model::entity_name(name)? != *name || number == 0 {
                     return Err("invalid key directory in recovery record".into());
                 }
             }
@@ -313,10 +444,25 @@ impl Store {
         Ok(())
     }
 
+    /// Removes only known pair files from directories unreferenced by state.
     fn finish_recovery(&self, state: &State, recovery: Recovery) -> Result<()> {
-        for (name, kind) in recovery.cleanup {
-            let directory = self.key_dir(&name);
-            if !state.keys.contains_key(&name) && metadata(&directory)?.is_some() {
+        for Cleanup { name, number, kind } in
+            recovery
+                .generations
+                .into_iter()
+                .chain(recovery.cleanup.into_iter().map(|(name, kind)| Cleanup {
+                    name,
+                    number: 1,
+                    kind,
+                }))
+        {
+            let directory = self.generation_dir(&name, number);
+            if !state
+                .keys
+                .keys()
+                .any(|id| state.directory(&self.key_root(), id) == directory)
+                && metadata(&directory)?.is_some()
+            {
                 keys::remove_pair(&directory, kind)?;
                 sync_directory(&self.key_root())?;
             }
@@ -398,7 +544,19 @@ impl Store {
         )
     }
 
+    /// Serializes local transactions. Never wait for an endpoint lock while holding this.
     pub(crate) fn lock(&self) -> Result<File> {
+        self.named_lock("state.lock")
+    }
+
+    /// Serializes remote edits to one login without blocking unrelated profile changes.
+    pub(crate) fn endpoint_lock(&self, target: &crate::ssh::Target) -> Result<File> {
+        let id = crate::session::pairing_id(&target.hostname, target.port, &target.user);
+        self.named_lock(&format!("remote-{id}.lock"))
+    }
+
+    /// Opens a persistent private lock file, checking existing ownership before use.
+    fn named_lock(&self, name: &str) -> Result<File> {
         permissions::parents(&self.root)?;
         #[cfg(windows)]
         if create_directory(&self.root)? {
@@ -407,7 +565,7 @@ impl Store {
         #[cfg(not(windows))]
         ensure_directory(&self.root)?;
         permissions::managed(&self.root, true, false)?;
-        let path = self.root.join("state.lock");
+        let path = self.root.join(name);
         #[cfg(not(windows))]
         if metadata(&path)?.is_some() {
             permissions::managed(&path, false, false)?;

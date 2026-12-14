@@ -1,5 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
+# Test startup files with the original token, including group ownership when elevated.
+cargo test --locked --bin msh completion::profile::profile_round_trip_and_conflicts
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
 # Elevated Windows runners can assign Administrators ownership to new files.
 # Set the default owner used by this test process and the children running msh.
 Add-Type -TypeDefinition @"

@@ -1,4 +1,5 @@
 use crate::{Result, completion::Shell, model};
+use clap::ValueEnum;
 use dialoguer::{Confirm, Input, Select};
 use std::io::{self, IsTerminal};
 
@@ -59,6 +60,7 @@ impl Prompt {
         Ok(Confirm::new().with_prompt(question).interact()?)
     }
 
+    /// Uses an explicit or detected shell, or prompts for one when interactive.
     pub(super) fn completion_shell(self, supplied: Option<Shell>) -> Result<Shell> {
         if let Some(shell) = supplied {
             return Ok(shell);
@@ -70,17 +72,19 @@ impl Prompt {
         }
         if !self.available {
             return Err(
-                "could not detect shell; specify bash, fish, or powershell as the last argument"
+                "could not detect shell; specify bash, fish, powershell, or cmd as the last argument"
                     .into(),
             );
         }
+        let shells = Shell::value_variants();
+        let labels: Vec<_> = shells.iter().map(|shell| shell.name()).collect();
         let index = Select::new()
             .with_prompt("Shell")
-            .items(&["Bash", "Fish", "PowerShell"])
+            .items(&labels)
             .default(0)
             .interact_opt()?
             .ok_or("cancelled")?;
-        Ok([Shell::Bash, Shell::Fish, Shell::Powershell][index])
+        Ok(shells[index])
     }
 
     pub(super) fn choose_user(self, host: &model::Host) -> Result<Option<String>> {

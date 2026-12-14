@@ -18,15 +18,15 @@ pub(crate) fn render(state: &State, root: &Path) -> Result<String> {
         if let Some((user, _)) = host.effective_user() {
             writeln!(result, "    User {user}")?;
         }
-        for (user, keys) in &host.bindings {
-            if keys.is_empty() {
+        for user in host.bindings.keys() {
+            let identities = state.identities(name, user)?;
+            if identities.is_empty() {
                 continue;
             }
             writeln!(result, "Match originalhost {name} user {user}")?;
             writeln!(result, "    IdentitiesOnly yes")?;
-            for name in keys {
-                let kind = state.require_key(name)?;
-                let path = kind.private_file(&root.join("keys").join(name));
+            for (name, pair) in identities {
+                let path = pair.private_file(&state.directory(&root.join("keys"), name));
                 writeln!(result, "    IdentityFile {}", quoted_option(&path)?)?;
             }
         }
@@ -149,6 +149,42 @@ pub(crate) fn altered(text: &str, fragment: &Path, enabled: bool) -> Result<Stri
 
 pub(crate) fn enabled(text: &str) -> Result<bool> {
     Ok(owned_range(text)?.is_some())
+}
+
+/// Restores a single marked Include block. Extra directives, duplicate markers
+/// and ambiguous boundaries require manual review; surrounding bytes are kept.
+pub(crate) fn repaired(text: &str, fragment: &Path) -> Result<String> {
+    let Some(range) = owned_range(text)? else {
+        return altered(text, fragment, true);
+    };
+    let contents = &text[range.clone()];
+    let newline = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lines: Vec<_> = contents.lines().collect();
+    if lines.len() == 3
+        && lines[1]
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("include"))
+        || lines.len() == 2
+    {
+        let final_newline = if contents.ends_with('\n') {
+            newline
+        } else {
+            ""
+        };
+        let mut result = text.to_owned();
+        let include = include_line(fragment)?;
+        result.replace_range(
+            range,
+            &format!("{START}{newline}{include}{newline}{END}{final_newline}"),
+        );
+        return Ok(result);
+    }
+    Err("managed Include block contains unrecognized directives; review SSH config manually".into())
 }
 
 pub(crate) fn check_conflicts(
@@ -471,13 +507,14 @@ mod tests {
         use crate::{keys::KeyKind, model::Host};
         let home = crate::store::account_home().unwrap();
         let mut state = State::default();
-        state.keys.insert("work".into(), KeyKind::Ed25519);
+        let id = "a".repeat(64);
+        state.keys.insert(id.clone(), KeyKind::Ed25519);
         let mut host = Host::new("git.example".into(), 22, Some("git".into()));
-        host.bind("git", "work".into()).unwrap();
+        host.bind("git", id.clone()).unwrap();
         state.hosts.insert("git".into(), host);
         for dir in [".ssh/msh", "other profile/msh"] {
             let config = render(&state, &home.join(dir)).unwrap();
-            assert!(config.contains(&format!("IdentityFile \"~/{dir}/keys/work/id_ed25519\"")));
+            assert!(config.contains(&format!("IdentityFile \"~/{dir}/keys/{id}/id_ed25519\"")));
         }
         let outside = home.with_file_name("unrelated-user").join("msh");
         let absolute = ssh_path(&outside).unwrap();
@@ -488,7 +525,7 @@ mod tests {
         assert!(
             render(&state, &outside)
                 .unwrap()
-                .contains(&format!("IdentityFile \"{absolute}/keys/work/id_ed25519\""))
+                .contains(&format!("IdentityFile \"{absolute}/keys/{id}/id_ed25519\""))
         );
     }
 

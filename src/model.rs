@@ -1,18 +1,28 @@
-use crate::{Result, keys::KeyKind};
+//! Canonical profile, ordered account identities and endpoint validation.
+mod legacy;
+use crate::{Result, access::Installation, keys::KeyKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 3;
 
+/// Canonical profile. Bindings and authorizations reference full public key digests.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct State {
     pub(crate) format_version: u32,
     #[serde(default)]
     pub(crate) hosts: BTreeMap<String, Host>,
+    /// Local pairs indexed by SHA-256 ID.
     #[serde(default)]
     pub(crate) keys: BTreeMap<String, KeyKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) installations: Vec<Installation>,
+    /// Original directories used until a legacy profile is committed as v3.
+    #[serde(skip)]
+    pub(crate) legacy: BTreeMap<String, (String, u32)>,
 }
 
 impl Default for State {
@@ -21,11 +31,29 @@ impl Default for State {
             format_version: STATE_VERSION,
             hosts: BTreeMap::new(),
             keys: BTreeMap::new(),
+            installations: Vec::new(),
+            legacy: BTreeMap::new(),
         }
     }
 }
 
 impl State {
+    /// Reads the current or legacy format and validates all references.
+    pub(crate) fn parse(text: &str, root: &Path) -> Result<Self> {
+        let document: toml::Table = toml::from_str(text)?;
+        let state = match document
+            .get("format_version")
+            .and_then(toml::Value::as_integer)
+        {
+            Some(1 | 2) => legacy::convert(document, root)?,
+            Some(version) if version == i64::from(STATE_VERSION) => document.try_into()?,
+            _ => return Err("missing or unsupported state format version".into()),
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Validates canonical names, local relationships, and installation records.
     pub(crate) fn validate(&self) -> Result<()> {
         if self.format_version != STATE_VERSION {
             return Err(format!("unsupported state format version {}", self.format_version).into());
@@ -36,12 +64,33 @@ impl State {
             }
             host.validate()?;
             for binding in host.bindings.values().flatten() {
-                self.require_key(binding)?;
+                self.kind(binding)?;
             }
         }
-        for name in self.keys.keys() {
-            if entity_name(name)? != *name {
-                return Err(format!("non-canonical key name '{name}'").into());
+        for id in self.keys.keys() {
+            if id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err("invalid key ID".into());
+            }
+        }
+        let mut active = BTreeSet::new();
+        let mut retired = BTreeSet::new();
+        for entry in &self.installations {
+            entry.validate()?;
+            let id = (&entry.key, &entry.host, &entry.user);
+            if let Some(target) = &entry.retired {
+                if !retired.insert((id, &target.hostname, target.port, &entry.public_key)) {
+                    return Err("duplicate retained installation".into());
+                }
+            } else {
+                self.host(&entry.host)?.require_user(&entry.user)?;
+                self.kind(&entry.key)?;
+                if !active.insert(id) {
+                    return Err("duplicate active installation".into());
+                }
             }
         }
         Ok(())
@@ -59,19 +108,113 @@ impl State {
             .ok_or_else(|| format!("unknown host '{name}'").into())
     }
 
-    pub(crate) fn require_key(&self, name: &str) -> Result<KeyKind> {
+    /// Looks up a local pair using its complete canonical ID.
+    pub(crate) fn kind(&self, id: &str) -> Result<KeyKind> {
         self.keys
-            .get(name)
+            .get(id)
             .copied()
-            .ok_or_else(|| format!("unknown key '{name}'").into())
+            .ok_or_else(|| format!("unknown key '{id}'").into())
+    }
+
+    /// Lists IDs, including retained public material for archival operations.
+    pub(crate) fn ids(&self, retained: bool) -> BTreeSet<&str> {
+        self.keys
+            .keys()
+            .map(String::as_str)
+            .chain(
+                self.installations
+                    .iter()
+                    .filter(|_| retained)
+                    .map(|e| e.key.as_str()),
+            )
+            .collect()
+    }
+
+    /// Resolves an unambiguous prefix. Retained IDs also participate in ambiguity checks.
+    pub(crate) fn resolve_id(&self, prefix: &str) -> Result<String> {
+        let prefix = prefix.to_ascii_lowercase();
+        if prefix.is_empty() {
+            return Err("empty key ID".into());
+        }
+        let mut matches = self
+            .ids(true)
+            .into_iter()
+            .filter(|id| id.starts_with(&prefix));
+        let id = matches
+            .next()
+            .ok_or_else(|| format!("unknown key '{prefix}'"))?;
+        if matches.next().is_some() {
+            return Err(format!("ambiguous key ID '{prefix}', specify more digits").into());
+        }
+        Ok(id.to_owned())
+    }
+
+    /// Keeps redirected tables stable as new IDs enter the profile.
+    pub(crate) fn display_id<'a>(&self, id: &'a str) -> &'a str {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            self.short(id)
+        } else {
+            id
+        }
+    }
+
+    /// Smallest display prefix of at least eight digits unique in this profile.
+    pub(crate) fn short<'a>(&self, id: &'a str) -> &'a str {
+        let mut len = 8;
+        for other in self.ids(true) {
+            if other != id {
+                len = len.max(
+                    1 + other
+                        .bytes()
+                        .zip(id.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count(),
+                );
+            }
+        }
+        &id[..len.min(id.len())]
+    }
+
+    /// Resolves the actual path even during read-only access to legacy state.
+    pub(crate) fn directory(&self, root: &Path, id: &str) -> PathBuf {
+        self.legacy.get(id).map_or_else(
+            || root.join(id),
+            |(name, n)| crate::keys::directory(root, name, *n),
+        )
+    }
+
+    /// Returns the account's primary key without inferring access from the registry.
+    pub(crate) fn primary(&self, alias: &str, user: &str) -> Result<String> {
+        self.host(alias)?
+            .bindings
+            .get(user)
+            .and_then(|v| v.first())
+            .cloned()
+            .ok_or_else(|| format!("no key bound to {user}@{alias}").into())
+    }
+
+    /// Supplies the same ordered list to msh and generated OpenSSH configuration.
+    pub(crate) fn identities<'a>(
+        &'a self,
+        alias: &str,
+        user: &str,
+    ) -> Result<Vec<(&'a str, KeyKind)>> {
+        self.host(alias)?
+            .bindings
+            .get(user)
+            .into_iter()
+            .flatten()
+            .map(|id| Ok((id.as_str(), self.kind(id)?)))
+            .collect()
     }
 
     pub(crate) fn bound_accounts(&self, name: &str) -> Vec<String> {
         let mut result = Vec::new();
         for (host_name, host) in &self.hosts {
             for (user, keys) in &host.bindings {
-                if keys.contains(name) {
-                    result.push(format!("{host_name}/{user}"));
+                if keys.iter().any(|id| id == name) {
+                    result.push(format!("{user}@{host_name}"));
                 }
             }
         }
@@ -89,7 +232,8 @@ pub(crate) struct Host {
     #[serde(default)]
     pub(crate) users: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) bindings: BTreeMap<String, BTreeSet<String>>,
+    /// Primary first, then distinct fallback IDs in explicit SSH order.
+    pub(crate) bindings: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +263,10 @@ impl Host {
         if let Some(user) = &self.default_user {
             self.require_user(user)?;
         }
-        for user in self.bindings.keys() {
+        for (user, ids) in &self.bindings {
+            if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+                return Err("duplicate account key".into());
+            }
             self.require_user(user)?;
         }
         Ok(())
@@ -171,19 +318,29 @@ impl Host {
         Ok(())
     }
 
+    /// Appends a fallback without changing the order of existing identities.
     pub(crate) fn bind(&mut self, user: &str, key: String) -> Result<()> {
+        self.bind_ordered(user, key, false)
+    }
+
+    /// Promotes a new or existing key without duplicating or reordering fallbacks.
+    pub(crate) fn bind_ordered(&mut self, user: &str, key: String, primary: bool) -> Result<()> {
         self.require_user(user)?;
-        self.bindings
-            .entry(user.to_owned())
-            .or_default()
-            .insert(key);
+        let ids = self.bindings.entry(user.to_owned()).or_default();
+        if primary {
+            ids.retain(|id| id != &key);
+            ids.insert(0, key);
+        } else if !ids.contains(&key) {
+            ids.push(key)
+        }
         Ok(())
     }
 
+    /// Removes only the selected binding, promoting the next ID if necessary.
     pub(crate) fn unbind(&mut self, user: &str, key: &str) -> Result<()> {
         self.require_user(user)?;
         if let Some(keys) = self.bindings.get_mut(user) {
-            keys.remove(key);
+            keys.retain(|id| id != key);
             if keys.is_empty() {
                 self.bindings.remove(user);
             }
@@ -252,4 +409,17 @@ pub(crate) fn hostname(value: &str) -> Result<String> {
         return Err(format!("invalid hostname '{value}'").into());
     }
     Ok(value.to_owned())
+}
+
+/// Prefix collisions must never silently select the first matching key.
+#[test]
+fn ambiguous_key_prefixes_require_more_digits() {
+    let mut state = State::default();
+    let a = format!("abcdef120{}", "0".repeat(55));
+    let b = format!("abcdef121{}", "0".repeat(55));
+    state.keys.insert(a.clone(), KeyKind::Ed25519);
+    state.keys.insert(b.clone(), KeyKind::Ed25519);
+    assert!(state.resolve_id("abcdef12").is_err());
+    assert_eq!(state.short(&a), "abcdef120");
+    assert_eq!(state.resolve_id("ABCDEF121").unwrap(), b);
 }

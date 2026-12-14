@@ -13,13 +13,14 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn ok(root: &Path, args: &[&str]) {
+fn ok(root: &Path, args: &[&str]) -> String {
     let output = run(root, args);
     assert!(
         output.status.success(),
         "{args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).unwrap()
 }
 
 fn effective(root: &Path, target: &str) -> String {
@@ -58,7 +59,8 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
             "--no-passphrase",
         ],
     );
-    ok(&root, &["k", "add", "deploy", "--no-passphrase"]);
+    let primary = ok(&root, &["k", "show", "staging"]).lines().next().unwrap()[4..].to_string();
+    let deploy = ok(&root, &["k", "add", "--no-passphrase"]);
     let bad_key = run(
         &root,
         &["h", "u", "add", "staging", "deploy", "--key", "missing"],
@@ -66,23 +68,23 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
     assert!(!bad_key.status.success());
     ok(
         &root,
-        &["h", "u", "add", "staging", "deploy", "--key", "deploy"],
+        &["h", "u", "add", "staging", "deploy", "--key", deploy.trim()],
     );
     ok(&root, &["config", "enable"]);
     ok(&root, &["config", "enable"]);
     let staged = effective(&root, "staging");
     assert!(staged.contains("user operator\n"));
-    assert!(staged.contains("/keys/staging/id_ed25519"));
+    assert!(staged.contains(&format!("/keys/{primary}/id_ed25519")));
     let explicit = effective(&root, "deploy@staging");
     assert!(explicit.contains("user deploy\n"));
-    assert!(explicit.contains("/keys/deploy/id_ed25519"));
-    assert!(!explicit.contains("/keys/staging/id_ed25519"));
+    assert!(explicit.contains(&format!("/keys/{}/id_ed25519", deploy.trim())));
+    assert!(!explicit.contains(&format!("/keys/{primary}/id_ed25519")));
     ok(&root, &["h", "u", "default", "staging", "--clear"]);
     assert!(effective(&root, "staging").contains("user fallback\n"));
     ok(&root, &["config", "disable"]);
     assert_eq!(fs::read_to_string(root.join("config")).unwrap(), original);
     ok(&root, &["h", "show", "staging"]);
-    ok(&root, &["k", "pub", "staging"]);
+    ok(&root, &["k", "pub", "operator@staging"]);
     ok(&root, &["config", "enable"]);
     assert!(effective(&root, "deploy@staging").contains("hostname stage.example"));
 }
@@ -112,7 +114,12 @@ fn v05_windows_openssh_and_git_resolve_the_same_identity() {
     }
     let generated = fs::read_to_string(&config).unwrap();
     assert!(generated.contains("Include \"~/"));
-    let key = root.join("msh/keys/git-fixture/id_ed25519");
+    let id = ok(&root, &["k", "show", "git-fixture"])
+        .lines()
+        .next()
+        .unwrap()[4..]
+        .to_string();
+    let key = root.join("msh/keys").join(id).join("id_ed25519");
     let expected = format!(
         "identityfile ~/{}",
         key.strip_prefix(home.home_dir())
@@ -261,7 +268,8 @@ fn v05_nested_includes_reject_conflicts_and_preserve_unrelated_hosts() {
     assert_eq!(effective(root, "github.com"), github_before);
     let staging = effective(root, "staging");
     assert!(staging.contains("proxyjump isolated-jump"));
-    assert!(staging.contains("/keys/staging/id_ed25519"));
+    let id = ok(root, &["k", "show", "staging"]).lines().next().unwrap()[4..].to_string();
+    assert!(staging.contains(&format!("/keys/{id}/id_ed25519")));
     assert!(!staging.contains("github_key"));
 
     fs::write(

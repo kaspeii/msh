@@ -12,22 +12,23 @@ export PATH="$work/bin:$PATH"
 msh h add production example.test root --no-key
 msh h u add production deploy
 msh h add staging stage.example guest --no-key
-msh k add work --no-passphrase
-msh k add spare --no-passphrase
-msh k bind work production root
-test "$(msh __complete -- key pub wo)" = work
+id=$(msh k add --comment work --no-passphrase)
+msh k bind root@production --key "$id"
+msh k regen root@production --no-passphrase
+msh k record root@production --key "$id"
+short=$(msh k ls | awk '$3=="work" {print substr($1,1,8)}')
+export short
+test "$(msh __complete -- key pub "$short")" = "$short"
 test "$(msh __complete -- connect production de)" = deploy
 test "$(msh __complete -- connect root@pro)" = root@production
 test "$(msh __complete -- h u default production de)" = deploy
 test "$(msh __complete -- h u remove production ro)" = root
-test "$(msh __complete -- h user add production other --key wo)" = work
-test "$(msh __complete -- k unbind '')" = work
-test "$(msh __complete -- k unbind work '')" = production
-test "$(msh __complete -- k unbind work production '')" = root
-test -z "$(msh __complete -- k unbind spare '')"
-test -z "$(msh __complete -- k unbind work staging '')"
-test "$(msh __complete -- k bind work production de)" = deploy
-test "$(msh __complete -- h test --key=wo)" = --key=work
+test "$(msh __complete -- h user add production other --key "$short")" = "$short"
+test "$(msh __complete -- k unbind root@pro)" = root@production
+test "$(msh __complete -- k bind production de)" = deploy
+test "$(msh __complete -- k bind staging --from root@pro)" = root@production
+test "$(msh __complete -- k record root@pro)" = root@production
+test "$(msh __complete -- h test --key="$short")" = "--key=$short"
 for alias in h k; do msh __complete -- '' | grep -Fxq "$alias"; done
 msh __complete -- h '' | grep -Fxq u
 if msh __complete -- '' | grep -Eq '^(u|user)$'; then
@@ -63,6 +64,18 @@ bash -c '
     COMP_CWORD=3
     _msh_complete
     test "${COMPREPLY[*]}" = production
+    COMP_WORDS=(msh k pub "$short")
+    COMP_CWORD=3
+    _msh_complete
+    test "${COMPREPLY[*]}" = "$short"
+    COMP_WORDS=(msh k install pro)
+    COMP_CWORD=3
+    _msh_complete
+    test "${COMPREPLY[*]}" = production
+    COMP_WORDS=(msh h test production --key = "$short")
+    COMP_CWORD=6
+    _msh_complete
+    test "${COMPREPLY[*]}" = "$short"
 '
 fish -c '
     msh completion > "$MSH_COMPLETION_DIR/auto"

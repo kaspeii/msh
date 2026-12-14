@@ -35,17 +35,17 @@ pub(super) fn run(prompt: Prompt, action: Option<Action>, shell: Option<Shell>) 
         | Action::Disable { shell } => shell,
     })?;
     if matches!(action, Action::Print { .. }) {
-        print!("{}", completion::script(shell));
+        crate::output::out!("{}", completion::script(shell))?;
         return Ok(());
     }
     let profile = Profile::locate(shell)?;
     if matches!(action, Action::Status { .. }) {
-        println!(
+        crate::output::outln!(
             "{} completion: {} ({})",
-            profile.name(),
+            profile.shell.name(),
             profile.status()?,
             profile.path.display()
-        );
+        )?;
         return Ok(());
     }
     let store = Store::open()?;
@@ -61,15 +61,17 @@ fn set(store: &Store, profile: &Profile, enable: bool) -> Result<()> {
     )?;
     eprintln!(
         "{} completion {} in {}. Open a new shell for changes to take effect.",
-        profile.name(),
+        profile.shell.name(),
         if enable { "enabled" } else { "disabled" },
         profile.path.display()
     );
     Ok(())
 }
 
+/// Offers completion once per shell during interactive host setup.
 pub(super) fn offer(store: &Store) -> Result<()> {
-    let Some(shell) = Shell::detect() else {
+    // cmd.exe may be running without Clink. Its installer is opt-in via enable.
+    let Some(shell) = Shell::detect().filter(|shell| *shell != Shell::Cmd) else {
         return Ok(());
     };
     let _lock = store.lock()?;
@@ -85,7 +87,7 @@ pub(super) fn offer(store: &Store) -> Result<()> {
     if dialoguer::Confirm::new()
         .with_prompt(format!(
             "Enable {} tab completion in {}?",
-            profile.name(),
+            profile.shell.name(),
             profile.path.display()
         ))
         .default(true)

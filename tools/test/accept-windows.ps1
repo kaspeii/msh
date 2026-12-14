@@ -30,8 +30,8 @@ try {
         "Host *`n    UserKnownHostsFile `"$knownHostsPath`"`n    StrictHostKeyChecking yes`n    HashKnownHosts yes`n    IdentityAgent none`n    IdentitiesOnly yes`n"
     )
 
-    Invoke-Msh k add legacy-fixture --no-passphrase
-    $testKey = Join-Path $env:MSH_STATE_DIR 'keys/legacy-fixture/id_ed25519'
+    $fixtureId = Invoke-Msh k add --no-passphrase
+    $testKey = Join-Path $env:MSH_STATE_DIR "keys/$fixtureId/id_ed25519"
     $oldKey = (Join-Path $env:MSH_SSH_DIR 'existing key').Replace('\', '/')
     Copy-Item -LiteralPath $testKey -Destination $oldKey
     [System.IO.File]::AppendAllText($sshConfig, "Host manual-fixture`n    HostName 127.0.0.1`n    IdentityFile `"$oldKey`"`n")
@@ -50,7 +50,8 @@ try {
     }
     Write-Host 'When asked for the disposable account password, enter msh-native-fixture.'
     Invoke-Msh k install native
-    Invoke-Msh h test native --key native
+    $nativeId = ((Invoke-Msh k show native | Select-String '^ID: ').Line -split ' ')[1]
+    Invoke-Msh h test native --key $nativeId
     Invoke-Msh config enable
     $manualAfter = & ssh -G -T -F $sshConfig manual-fixture
     if ($LASTEXITCODE -ne 0 -or (Compare-Object $manualBefore $manualAfter)) {
@@ -79,9 +80,9 @@ try {
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($sshConfig)) -ne $userConfigBytes) {
         throw 'Integration did not restore the original user config'
     }
-    Invoke-Msh h test native --key native
+    Invoke-Msh h test native --key $nativeId
 
-    $privateKey = Join-Path $env:MSH_STATE_DIR 'keys/native/id_ed25519'
+    $privateKey = Join-Path $env:MSH_STATE_DIR "keys/$nativeId/id_ed25519"
     & icacls.exe $privateKey
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the generated key ACL' }
     Write-Host 'Check that the test key ACL permits only the owner and any permitted system identities.'

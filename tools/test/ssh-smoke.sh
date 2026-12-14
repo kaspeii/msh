@@ -99,13 +99,13 @@ if [ "$#" -gt 0 ]; then
         export SUDO_UID="$(id -u operator)" SUDO_USER=operator
         "$msh" h ls > "$run_dir/sudo.out" 2> "$run_dir/sudo.err"
         cmp "$run_dir/root.out" "$run_dir/sudo.out"
-        grep -Fq 'Warning: running as root. Using msh profile /root/.ssh/msh' "$run_dir/sudo.err"
+        grep -Fq 'Warning: sudo changed the effective user. Using msh profile /root/.ssh/msh' "$run_dir/sudo.err"
         MSH_STATE_DIR="$run_dir/explicit" "$msh" h ls 2> "$run_dir/explicit.err" > /dev/null
         grep -Fq "$run_dir/explicit" "$run_dir/explicit.err"
         test ! -e "$HOME"
         runuser -u guest -- env HOME=/root SUDO_UID="$SUDO_UID" SUDO_USER=operator \
             "$msh" h add own own.example --no-key 2> "$run_dir/guest.err" || { cat "$run_dir/guest.err"; exit 1; }
-        test ! -s "$run_dir/guest.err"
+        grep -Fq 'Warning: sudo changed the effective user. Using msh profile /home/guest/.ssh/msh' "$run_dir/guest.err"
         test -f /home/guest/.ssh/msh/state.toml
         if MSH_STATE_DIR="$run_dir/safe" MSH_SSH_DIR=/home/guest/.ssh "$msh" config enable 2> "$run_dir/foreign.err"; then exit 1; fi
         grep -Fq 'unsafe ownership' "$run_dir/foreign.err"
@@ -121,11 +121,11 @@ if [ "$#" -gt 0 ]; then
         install -o deploy -g users -m 600 "$run_dir/deploy" /home/deploy/test-key
         install -o deploy -g users -m 600 "$run_dir/deploy.pub" /home/deploy/test-key.pub
         as_deploy() { runuser -u deploy -- env -u SUDO_UID -u SUDO_USER HOME=/root "$msh" "$@"; }
-        as_deploy k import work /home/deploy/test-key /home/deploy/test-key.pub
-        as_deploy h add portable 127.0.0.1 deploy 2222 --key work
+        portable_id=$(as_deploy k import /home/deploy/test-key /home/deploy/test-key.pub)
+        as_deploy h add portable 127.0.0.1 deploy 2222 --key "$portable_id"
         as_deploy config enable
         grep -Fxq 'Include "msh/config"' /home/deploy/.ssh/config
-        grep -Fxq '    IdentityFile "~/.ssh/msh/keys/work/id_ed25519"' /home/deploy/.ssh/msh/config
+        grep -Fxq '    IdentityFile "~/.ssh/msh/keys/'"$portable_id"'/id_ed25519"' /home/deploy/.ssh/msh/config
         test "$(runuser -u deploy -- ssh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes portable id -un)" = deploy
         as_deploy config disable
         echo 'Portable Include and IdentityFile verified by real SSH login'
@@ -149,38 +149,55 @@ if [ "$#" -gt 0 ]; then
     printf 'Host *\n    IdentityFile "%s/operator"\n    UserKnownHostsFile "%s/known_hosts"\n    StrictHostKeyChecking yes\n' \
         "$run_dir" "$MSH_SSH_DIR" > "$MSH_SSH_DIR/config"
     "$msh" h add lab 127.0.0.1 operator 2222 --no-passphrase
-    "$msh" k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
-    "$msh" h test lab --key bootstrap
-    "$msh" h add noauth 127.0.0.1 guest 2222 --key bootstrap
+    bootstrap=$("$msh" k import "$run_dir/operator" "$run_dir/operator.pub")
+    export bootstrap
+    lab_id=$("$msh" k show lab | awk '/^ID:/ {print $2}')
+    "$msh" h test lab --key "$bootstrap"
+    "$msh" h add noauth 127.0.0.1 guest 2222 --key "$bootstrap"
     "$msh" --non-interactive h test noauth
-    if "$msh" --non-interactive h test noauth --key bootstrap >"$run_dir/noauth.log" 2>&1; then
+    if "$msh" --non-interactive h test noauth --key "$bootstrap" >"$run_dir/noauth.log" 2>&1; then
         echo 'A server accepting the none method incorrectly passed the strict key test' >&2
         exit 1
     fi
     grep -Fq 'did not confirm authentication with the requested key' "$run_dir/noauth.log"
-    if "$msh" h test lab --key lab 2>"$run_dir/negative.log"; then
+    if "$msh" h test lab --key "$lab_id" 2>"$run_dir/negative.log"; then
         echo 'A different authorized key incorrectly passed the strict key test' >&2
         exit 1
     fi
     "$msh" k install lab
     "$msh" k install lab
-    "$msh" h test lab --key lab
+    "$msh" h test lab --key "$lab_id"
     installed=$("$msh" k pub lab)
     test "$("$msh" k authorized lab | grep -Fx "$installed" | wc -l)" -eq 1
-    "$msh" k bind bootstrap lab
+    "$msh" k bind lab --key "$bootstrap"
     sed '/IdentityFile/d' "$MSH_SSH_DIR/config" > "$run_dir/without-global-key"
     cp "$run_dir/without-global-key" "$MSH_SSH_DIR/config"
     "$msh" config enable
     "$msh" config disable
-    "$msh" h test lab --key lab
+    "$msh" h test lab --key "$lab_id"
     "$msh" k install lab
+    # The unrecorded previous key must still work without the bootstrap binding.
+    "$msh" k forget lab
+    "$msh" k unbind lab --key "$bootstrap"
+    "$msh" k regen lab --no-passphrase
+    "$msh" h test operator@lab
+    "$msh" k bind lab --key "$bootstrap"
+    "$msh" h test operator@lab --key "$lab_id"
+    "$msh" k install operator@lab
+    "$msh" k sync operator@lab
+    "$msh" k installations "$lab_id" | grep -Fq observed
+    "$msh" k unbind lab --key "$lab_id"
+    "$msh" k rm "$lab_id" --force --yes
+    "$msh" k installations "$lab_id" | grep -Fq retained
+    "$msh" k revoke lab --key "$lab_id" --yes
+    if "$msh" k installations | grep -Fq retained; then exit 1; fi
+    lab_id=$("$msh" k show lab | awk '/^ID:/ {print $2}')
     "$msh" k revoke lab --yes
-    "$msh" k revoke lab --yes
-    if "$msh" h test lab --key lab 2>"$run_dir/revoked.log"; then
+    if "$msh" h test lab --key "$lab_id" 2>"$run_dir/revoked.log"; then
         echo 'A revoked key incorrectly passed the strict key test' >&2
         exit 1
     fi
-    "$msh" h test lab --key bootstrap
+    "$msh" h test lab --key "$bootstrap"
     old_host_key=$(ssh-keygen -lf "$run_dir/host.pub" | awk '{print $2}')
     test "$("$msh" h show lab | grep -Fc "$old_host_key")" -eq 1
     cp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-original"
@@ -190,7 +207,7 @@ if [ "$#" -gt 0 ]; then
     fi
     cmp "$MSH_SSH_DIR/known_hosts" "$run_dir/known-original"
     "$msh" h trust lab --fingerprint "$old_host_key" --yes
-    "$msh" h test lab --key bootstrap
+    "$msh" h test lab --key "$bootstrap"
     cp "$MSH_SSH_DIR/config" "$run_dir/client-original"
     printf 'Host lab\n    HostKeyAlias another-name\n    ProxyCommand touch %s\n' "$run_dir/proxy-ran" > "$run_dir/conflict"
     cat "$run_dir/client-original" >> "$run_dir/conflict"
@@ -231,7 +248,8 @@ if [ "$#" -gt 0 ]; then
     (sleep 1; printf '%s\n' 'fixture-password') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" k install password' /dev/null > "$run_dir/password.log" 2>&1 ||
         { cat "$run_dir/password.log" >&2; exit 1; }
-    "$msh" h test password --key password
+    password_id=$("$msh" k show password | awk '/^ID:/ {print $2}')
+    "$msh" h test password --key "$password_id"
     printf 'msh remote checks: first registration authenticated using the account password\n'
 fi
 
@@ -239,7 +257,7 @@ if [ "$#" -gt 1 ]; then
     package=$2
     export MSH_TEST_BIN="$msh"
     export MSH_TEST_PACKAGE="$package"
-    "$msh" h u add lab deploy --key password
+    "$msh" h u add lab deploy --key "$password_id"
     "$msh" config enable
     test "$(ssh -G -T -F "$MSH_SSH_DIR/config" lab | awk '$1 == "user" {print $2}')" = "$(id -un)"
     for action in connect 'k install'; do
@@ -259,7 +277,7 @@ if [ "$#" -gt 1 ]; then
     (sleep 1; printf '\n') |
         timeout 10 script -qefc 'exec "$MSH_TEST_BIN" k install lab' /dev/null > "$run_dir/choose-key.log" 2>&1 ||
         { cat "$run_dir/choose-key.log" >&2; exit 1; }
-    "$msh" h test lab deploy --key lab
+    "$msh" h test lab deploy --key "$password_id"
     (sleep 1; printf '\n'; sleep 1; printf 'y\n'; sleep 1; printf '%s\n' 'test (id -un) = deploy; and status is-interactive; and status is-login; and test "$MSH_FIXTURE_LOGIN" = fish; and contains -- "$HOME/profile-tools" $PATH; and type -q msh-copy; exit $status') |
         timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect lab --remote-package "$MSH_TEST_PACKAGE"' \
             /dev/null > "$run_dir/choose-connect.log" 2>&1 ||
@@ -320,6 +338,20 @@ if [ "$#" -gt 1 ]; then
     server_pairs=/home/operator/.msh-remote/clients
     pair_file=$(find "$server_pairs" -maxdepth 1 -type f -print -quit)
     test -n "$pair_file"
+    # A temporary clipboard session must not reuse or replace the registered device.
+    cp "$MSH_SSH_DIR/known_hosts" "$run_dir/hosts-before-force"
+    cp -R "$MSH_SSH_DIR/msh/pairings" "$run_dir/pairings-before-force"
+    cp -R "$server_pairs" "$run_dir/clients-before-force"
+    (sleep 1; printf y; sleep 1; printf '%s\n' "$old_host_key"; sleep 2
+        printf '%s\n' 'test "$MSH_REMOTE_BIN" = "$HOME/.msh-session-$MSH_REMOTE_CLIENT/bin" && type msh-copy >/dev/null && ! msh-paste; exit $?') |
+        timeout 20 script -qefc 'exec "$MSH_TEST_BIN" operator@lab --force --remote-package "$MSH_TEST_PACKAGE"' \
+            /dev/null > "$run_dir/force-clipboard.log" 2>&1 ||
+        { cat "$run_dir/force-clipboard.log" >&2; exit 1; }
+    grep -Fq 'clipboard reading requires' "$run_dir/force-clipboard.log"
+    cmp "$run_dir/hosts-before-force" "$MSH_SSH_DIR/known_hosts"
+    diff -r "$run_dir/pairings-before-force" "$MSH_SSH_DIR/msh/pairings"
+    diff -r "$run_dir/clients-before-force" "$server_pairs"
+    test -z "$(find /home/operator -maxdepth 1 -name '.msh-session-*' -print -quit)"
     first_pair=${pair_file##*/}
     stale="/tmp/msh-$first_pair-00000000000000000000000000000000.sock"
     other="/tmp/msh-$first_pair-ffffffffffffffffffffffffffffffff.sock"
@@ -338,8 +370,8 @@ if [ "$#" -gt 1 ]; then
     cp "$MSH_SSH_DIR/known_hosts" "$second_profile/known_hosts"
     printf 'Host *\n    StrictHostKeyChecking yes\n' > "$second_profile/config"
     second_msh() { MSH_SSH_DIR="$second_profile" "$msh" "$@"; }
-    second_msh k import bootstrap "$run_dir/operator" "$run_dir/operator.pub"
-    second_msh h add lab 127.0.0.1 operator 2222 --key bootstrap
+    second_msh k import "$run_dir/operator" "$run_dir/operator.pub"
+    second_msh h add lab 127.0.0.1 operator 2222 --key "$bootstrap"
     second_msh h remote install lab --remote-package "$package"
     test "$(find "$server_pairs" -maxdepth 1 -type f | wc -l)" -eq 2
     timeout 30 xvfb-run -a python3 /msh-test/session-crash-smoke.py "$msh" "$MSH_SSH_DIR" "$second_profile"
@@ -398,15 +430,27 @@ if [ "$#" -gt 0 ]; then
         if ssh-keyscan -T 2 -p 2222 127.0.0.1 2>/dev/null | grep -q ssh-ed25519; then break; fi
         sleep 1
     done
-    if "$msh" h test lab --key bootstrap >"$run_dir/changed.log" 2>&1; then
+    if "$msh" h test lab --key "$bootstrap" >"$run_dir/changed.log" 2>&1; then
         echo 'A changed host key was accepted' >&2
         exit 1
     fi
     grep -Fq 'REMOTE HOST IDENTIFICATION HAS CHANGED' "$run_dir/changed.log"
     replacement=$(ssh-keygen -lf "$run_dir/replacement-host.pub" | awk '{print $2}')
+    # Confirm a rescue key for this session only, with no helper or persistent trust.
+    cp "$MSH_SSH_DIR/known_hosts" "$run_dir/normal-hosts"
+    (sleep 1; printf '%s\n' "$replacement"; sleep 1; printf 'exit 0\n') |
+        timeout 15 script -qefc 'exec "$MSH_TEST_BIN" connect operator@lab --ssh --force' /dev/null > "$run_dir/rescue.log" 2>&1 ||
+        { cat "$run_dir/rescue.log" >&2; exit 1; }
+    cmp "$run_dir/normal-hosts" "$MSH_SSH_DIR/known_hosts"
+    if "$msh" lab --ssh </dev/null > "$run_dir/plain.log" 2>&1; then
+        echo 'A temporary rescue key became trusted' >&2
+        exit 1
+    fi
+    grep -Fq 'REMOTE HOST IDENTIFICATION HAS CHANGED' "$run_dir/plain.log"
     "$msh" h trust lab --fingerprint "$replacement" --yes
     test "$(grep -c '^|1|' "$MSH_SSH_DIR/known_hosts")" -eq 1
     grep -Fxq "$unrelated" "$MSH_SSH_DIR/known_hosts"
-    "$msh" h test lab --key bootstrap
+    "$msh" h test lab --key "$bootstrap"
+    printf 'exit 0\n' | "$msh" connect operator@lab --ssh
     printf 'Native OpenSSH scp/sftp and verified server key rotation passed\n'
 fi

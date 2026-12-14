@@ -4,9 +4,31 @@ use std::path::Path;
 #[cfg(windows)]
 pub(crate) use platform::{current_user_sid, own_new};
 
+/// Checks a user-owned managed resource and restricts access to secret files.
 pub(crate) fn managed(path: &Path, directory: bool, secret: bool) -> Result<()> {
     store::check_type(path, directory)?;
-    platform::check(path, Policy::Managed { secret })
+    platform::check(
+        path,
+        Policy::Managed {
+            secret,
+            #[cfg(windows)]
+            allow_admin_owner: false,
+        },
+    )
+}
+
+/// Checks a PowerShell startup file, which Windows may have created with the
+/// built-in Administrators group as owner when its creator was elevated.
+#[cfg(windows)]
+pub(crate) fn powershell_profile(path: &Path) -> Result<()> {
+    store::check_type(path, false)?;
+    platform::check(
+        path,
+        Policy::Managed {
+            secret: false,
+            allow_admin_owner: true,
+        },
+    )
 }
 
 pub(crate) fn parents(path: &Path) -> Result<()> {
@@ -24,8 +46,14 @@ pub(crate) fn parents(path: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
+/// Selects ownership and access rules for a resource or one of its ancestors.
 enum Policy {
-    Managed { secret: bool },
+    Managed {
+        secret: bool,
+        /// Accept group ownership for an existing Windows PowerShell profile.
+        #[cfg(windows)]
+        allow_admin_owner: bool,
+    },
     Ancestor,
 }
 
@@ -240,7 +268,16 @@ mod platform {
             .into());
         }
         let valid_owner = match policy {
-            Policy::Managed { .. } => !owner.is_null() && unsafe { EqualSid(owner, user) != 0 },
+            Policy::Managed {
+                allow_admin_owner, ..
+            } => {
+                !owner.is_null()
+                    && unsafe {
+                        EqualSid(owner, user) != 0
+                            || (allow_admin_owner
+                                && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0)
+                    }
+            }
             Policy::Ancestor => trusted(owner, user, installer.0),
         };
         if !valid_owner {
@@ -252,7 +289,7 @@ mod platform {
 
         const REPLACE: u32 = GENERIC_WRITE | GENERIC_ALL | 0x000D_0040; // delete, write DAC/owner, delete child
         let forbidden = match policy {
-            Policy::Managed { secret } => {
+            Policy::Managed { secret, .. } => {
                 REPLACE | 0x116 | if secret { GENERIC_READ | 0x1 } else { 0 }
             }
             Policy::Ancestor => REPLACE,
