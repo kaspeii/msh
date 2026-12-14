@@ -44,12 +44,6 @@ enum Command {
         #[command(subcommand)]
         command: HostCommand,
     },
-    /// Manage login names and key assignments for each host
-    #[command(visible_alias = "u")]
-    User {
-        #[command(subcommand)]
-        command: UserCommand,
-    },
     /// Manage SSH keys and authorize them on remote hosts
     #[command(visible_alias = "k")]
     Key {
@@ -91,8 +85,26 @@ enum ConfigCommand {
     Disable,
 }
 
+/// Commands for local keys and the SSH accounts that use them.
 #[derive(Subcommand)]
 enum KeyCommand {
+    /// Print the remote account's authorized_keys file over SSH
+    Authorized {
+        host: Option<String>,
+        user: Option<String>,
+    },
+    /// Assign a local key to a login without installing it remotely
+    Bind {
+        key: Option<String>,
+        host: Option<String>,
+        user: Option<String>,
+    },
+    /// Unlink a local key from a login without revoking remote access
+    Unbind {
+        key: Option<String>,
+        host: Option<String>,
+        user: Option<String>,
+    },
     /// Add a public key to a remote account's authorized_keys file
     Install {
         key: Option<String>,
@@ -140,8 +152,15 @@ enum KeyCommand {
     },
 }
 
+/// Commands for saved SSH endpoints and the logins associated with them.
 #[derive(Subcommand)]
 enum HostCommand {
+    /// Manage the saved logins for a host
+    #[command(visible_alias = "u")]
+    User {
+        #[command(subcommand)]
+        command: HostUserCommand,
+    },
     /// Manage the msh-remote clipboard helper on a remote account
     Remote {
         #[command(subcommand)]
@@ -166,7 +185,7 @@ enum HostCommand {
     Add(HostAdd),
     /// List saved hosts with their addresses, default users, and ports
     Ls,
-    /// Show connection settings, accounts, keys, and stored fingerprints
+    /// Show connection settings, login names, and stored fingerprints
     Show { name: Option<String> },
     /// Change the hostname or SSH port of a saved host
     Edit {
@@ -211,6 +230,7 @@ struct RemoteArgs {
     yes: bool,
 }
 
+/// Arguments for creating a host, with an optional initial login and key.
 #[derive(Args)]
 struct HostAdd {
     name: Option<String>,
@@ -222,29 +242,33 @@ struct HostAdd {
     port: Option<u16>,
     #[arg(long, conflicts_with = "key")]
     no_key: bool,
-    #[arg(long, conflicts_with_all = ["user", "no_key", "key", "no_passphrase"])]
+    /// Add the host without an initial login
+    #[arg(long, conflicts_with_all = ["user", "default", "no_key", "key", "no_passphrase"])]
     no_user: bool,
+    /// Set USER as the explicit default for the new host
+    #[arg(long, requires = "user")]
+    default: bool,
     #[arg(long)]
     key: Option<String>,
     #[arg(long, conflicts_with_all = ["key", "no_key"])]
     no_passphrase: bool,
 }
 
+/// Operations on the logins saved under a single host.
 #[derive(Subcommand)]
-enum UserCommand {
-    /// Print the remote account's authorized_keys file over SSH
-    Keys {
-        host: Option<String>,
-        user: Option<String>,
-    },
+enum HostUserCommand {
     /// Save a login name locally for an existing host
     Add {
         host: Option<String>,
         user: Option<String>,
+        /// Assign an existing local key to the new login
+        #[arg(long)]
+        key: Option<String>,
     },
     /// List saved logins, their keys, and the default for a host
-    Ls { host: Option<String> },
+    Show { host: Option<String> },
     /// Forget a saved login without deleting the remote account
+    #[command(visible_alias = "remove")]
     Rm {
         host: Option<String>,
         user: Option<String>,
@@ -257,18 +281,6 @@ enum UserCommand {
         user: Option<String>,
         #[arg(long, conflicts_with = "user")]
         clear: bool,
-    },
-    /// Assign a local key to a login without installing it remotely
-    Bind {
-        host: Option<String>,
-        user: Option<String>,
-        key: Option<String>,
-    },
-    /// Unlink a local key from a login without revoking remote access
-    Unbind {
-        host: Option<String>,
-        user: Option<String>,
-        key: Option<String>,
     },
 }
 
@@ -288,7 +300,6 @@ pub(crate) fn run() -> Result<()> {
             crate::completion::complete(Cli::command(), &Store::open()?.read()?, words)
         }
         Command::Host { command } => host::run(&Store::open()?, prompt, command),
-        Command::User { command } => user::run(&Store::open()?, prompt, command),
         Command::Key { command } => key::run(&Store::open()?, prompt, command),
         Command::Config { command } => match command {
             ConfigCommand::Preview => {

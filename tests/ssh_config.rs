@@ -54,13 +54,20 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
             "staging",
             "stage.example",
             "operator",
+            "--default",
             "--no-passphrase",
         ],
     );
-    ok(&root, &["u", "add", "staging", "deploy"]);
     ok(&root, &["k", "add", "deploy", "--no-passphrase"]);
-    ok(&root, &["u", "bind", "staging", "deploy", "deploy"]);
-    ok(&root, &["u", "default", "staging", "operator"]);
+    let bad_key = run(
+        &root,
+        &["h", "u", "add", "staging", "deploy", "--key", "missing"],
+    );
+    assert!(!bad_key.status.success());
+    ok(
+        &root,
+        &["h", "u", "add", "staging", "deploy", "--key", "deploy"],
+    );
     ok(&root, &["config", "enable"]);
     ok(&root, &["config", "enable"]);
     let staged = effective(&root, "staging");
@@ -70,7 +77,7 @@ fn v05_include_preserves_user_bytes_and_matches_explicit_login() {
     assert!(explicit.contains("user deploy\n"));
     assert!(explicit.contains("/keys/deploy/id_ed25519"));
     assert!(!explicit.contains("/keys/staging/id_ed25519"));
-    ok(&root, &["u", "default", "staging", "--clear"]);
+    ok(&root, &["h", "u", "default", "staging", "--clear"]);
     assert!(effective(&root, "staging").contains("user fallback\n"));
     ok(&root, &["config", "disable"]);
     assert_eq!(fs::read_to_string(root.join("config")).unwrap(), original);

@@ -33,7 +33,7 @@ fn v03_and_v14_create_bind_publish_rename_and_remove() {
     );
     assert!(ok(root, &["h", "show", "staging"]).contains("root (only user)"));
     assert_eq!(
-        ok(root, &["u", "ls", "staging"]),
+        ok(root, &["h", "u", "show", "staging"]),
         "USER\tDEFAULT\tKEYS\nroot\tonly user\tstaging\n"
     );
     let public = ok(root, &["k", "pub", "staging"]);
@@ -52,10 +52,56 @@ fn v03_and_v14_create_bind_publish_rename_and_remove() {
     );
     let result = msh(root, &["k", "rm", "work", "--yes"]);
     assert!(!result.status.success());
-    ok(root, &["u", "unbind", "staging", "root", "work"]);
+    ok(root, &["k", "unbind", "work", "staging"]);
     ok(root, &["k", "rm", "work", "--yes"]);
     assert!(!root.join("keys/work").exists());
     assert!(ok(root, &["h", "ls"]).contains("staging\tstage.example\troot\t22"));
+}
+
+/// Exercises automatic host and login selection for local bindings and checks
+/// that all four key operations reject an ambiguous account without a terminal.
+#[test]
+fn key_operations_resolve_short_targets_consistently() {
+    let profile = common::profile();
+    let path = profile.path();
+    ok(
+        path,
+        &[
+            "h",
+            "add",
+            "prod",
+            "prod.example",
+            "alice",
+            "--default",
+            "--no-passphrase",
+        ],
+    );
+    ok(path, &["h", "u", "add", "prod", "deploy"]);
+    ok(path, &["k", "unbind", "PROD"]);
+    assert!(!ok(path, &["k", "show", "prod"]).contains("Account:"));
+    ok(path, &["k", "bind", "PROD"]);
+    assert!(ok(path, &["k", "show", "prod"]).contains("Account: prod/alice"));
+    ok(path, &["k", "add", "work", "--no-passphrase"]);
+    ok(path, &["k", "bind", "work", "prod"]);
+    assert!(ok(path, &["k", "show", "work"]).contains("Account: prod/alice"));
+    assert!(ok(path, &["h", "show", "prod"]).contains("Users: alice, deploy\n"));
+    ok(path, &["k", "unbind", "work", "prod"]);
+    assert!(!ok(path, &["k", "show", "work"]).contains("Account:"));
+
+    ok(path, &["h", "u", "default", "prod", "--clear"]);
+    for action in ["bind", "unbind", "install", "revoke"] {
+        let mut args = vec!["--non-interactive", "k", action, "prod"];
+        if action == "revoke" {
+            args.push("--yes");
+        }
+        let result = msh(path, &args);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("missing required argument: user"),
+            "{args:?}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -210,7 +256,7 @@ fn v04_repairs_missing_and_modified_projection_without_recovery_record() {
     assert_eq!(fs::read(&config).unwrap(), original);
     fs::write(&config, "damaged").unwrap();
     let earlier_state = fs::read(&state).unwrap();
-    let failed = msh(root, &["u", "add", "staging", "root"]);
+    let failed = msh(root, &["h", "u", "add", "staging", "root"]);
     assert!(!failed.status.success());
     assert_eq!(fs::read(&config).unwrap(), original);
     assert_eq!(fs::read(&state).unwrap(), earlier_state);
@@ -256,7 +302,7 @@ fn v13_pairing_follows_endpoint_and_last_account_reference() {
 
     ok(root, &["h", "rename", "primary", "renamed"]);
     assert!(path.exists());
-    ok(root, &["u", "rm", "secondary", "root", "--yes"]);
+    ok(root, &["h", "u", "rm", "secondary", "root", "--yes"]);
     assert!(path.exists());
     ok(root, &["h", "edit", "renamed", "--port", "2222"]);
     assert!(!path.exists());

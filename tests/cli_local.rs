@@ -63,6 +63,7 @@ fn v01_required_arguments_and_conflicting_modes() {
         &["h", "add", "staging", "stage.example", "--no-key"],
     );
     let listing = ok(profile.path(), &["h", "ls"]);
+    assert!(listing.starts_with("NAME\tHOSTNAME\tDEFAULT\tPORT\n"));
     assert!(listing.contains("staging\tstage.example\troot\t22"));
 }
 
@@ -108,27 +109,77 @@ fn v02_default_user_tracks_explicit_assignment_and_current_accounts() {
     let path = profile.path();
     ok(path, &["h", "add", "Staging", "stage.example", "--no-key"]);
     assert!(ok(path, &["h", "show", "STAGING"]).contains("root (only user)"));
-    ok(path, &["u", "add", "staging", "deploy"]);
+    ok(path, &["h", "u", "add", "staging", "deploy"]);
     assert!(ok(path, &["h", "show", "staging"]).contains("Default user: -"));
     fails(
         path,
-        &["u", "default", "staging", "missing"],
+        &["h", "u", "default", "staging", "missing"],
         "unknown user",
     );
     fails(
         path,
-        &["u", "default", "staging"],
+        &["h", "u", "default", "staging"],
         "missing required argument: user",
     );
-    ok(path, &["u", "default", "staging", "deploy"]);
+    ok(path, &["h", "u", "default", "staging", "deploy"]);
     assert!(ok(path, &["h", "show", "staging"]).contains("deploy (assigned)"));
-    ok(path, &["u", "default", "staging", "--clear"]);
+    ok(path, &["h", "u", "default", "staging", "--clear"]);
     assert!(ok(path, &["h", "show", "staging"]).contains("Default user: -"));
-    ok(path, &["u", "default", "staging", "deploy"]);
-    ok(path, &["u", "rm", "staging", "deploy", "--yes"]);
+    ok(path, &["h", "u", "default", "staging", "deploy"]);
+    ok(path, &["h", "u", "rm", "staging", "deploy", "--yes"]);
     assert!(ok(path, &["h", "show", "staging"]).contains("root (only user)"));
-    ok(path, &["u", "add", "staging", "deploy"]);
+    ok(path, &["h", "u", "add", "staging", "deploy"]);
     assert!(ok(path, &["h", "show", "staging"]).contains("Default user: -"));
+}
+
+/// Verifies that an explicitly assigned initial login stays selected when
+/// another account is added, and that the account list belongs to the host.
+#[test]
+fn host_add_pins_default_and_host_user_show_lists_accounts() {
+    let profile = common::profile();
+    let path = profile.path();
+    fails(
+        path,
+        &["h", "add", "prod", "prod.example", "--default"],
+        "required arguments",
+    );
+    fails(
+        path,
+        &["h", "add", "prod", "prod.example", "--no-user", "--default"],
+        "cannot be used with",
+    );
+    assert!(!path.join("state.toml").exists());
+    ok(
+        path,
+        &[
+            "h",
+            "add",
+            "prod",
+            "prod.example",
+            "operator",
+            "2222",
+            "--default",
+            "--no-key",
+        ],
+    );
+    ok(path, &["host", "user", "add", "prod", "deploy"]);
+    let overview = ok(path, &["h", "show", "prod"]);
+    assert!(overview.contains("Port: 2222\n"));
+    assert!(overview.contains("Default user: operator (assigned)"));
+    assert!(overview.contains("Users: deploy, operator\n"));
+    assert_eq!(
+        ok(path, &["h", "u", "show", "prod"]),
+        "USER\tDEFAULT\tKEYS\ndeploy\t-\t-\noperator\tassigned\t-\n"
+    );
+    ok(path, &["h", "u", "remove", "prod", "deploy", "--yes"]);
+    assert!(!ok(path, &["h", "u", "show", "prod"]).contains("deploy"));
+    for legacy in ["user", "u"] {
+        fails(
+            path,
+            &[legacy, "add", "prod", "deploy"],
+            "unexpected argument",
+        );
+    }
 }
 
 #[test]

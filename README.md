@@ -66,9 +66,13 @@ If the host has only one account, `msh` selects it automatically. If several acc
 ```bash
 msh h ls
 msh h show prod
-msh u ls prod
+msh h u show prod
+msh h u add prod deploy
+msh h u default prod deploy
 msh k ls
 ```
+
+To set the initial default login when creating a host, use `msh h add prod server.example.com alice --default`. The `DEFAULT` column in `msh h ls` shows the login that `msh prod` will select automatically. `msh h show prod` includes the saved login names. `msh h u show prod` includes their key assignments. Use `msh h u rm prod deploy` to remove a saved login.
 
 Keys are stored independently of hosts, so you can use one key for several accounts. To create a key named `work`, print its public key, and use it for `alice@prod`, run the following commands.
 
@@ -76,10 +80,12 @@ Keys are stored independently of hosts, so you can use one key for several accou
 msh k add work
 msh k pub work
 msh k install work prod alice
-msh u bind prod alice work
+msh k bind work prod alice
 ```
 
-`install` authorizes the public key on the server. `bind` tells the local client which key to use for that account.
+`install` authorizes the public key on the server. `bind` tells the local client which key to use for that account. When adding a login, use `msh h u add prod deploy --key work` to save a local key assignment in the same step. Use `msh k unbind work prod alice` to remove the local assignment and `msh k authorized prod alice` to read the server's authorized keys.
+
+`bind`, `unbind`, `install`, and `revoke` use the host's default or only login when `USER` is omitted. If `HOST` is also omitted, they use the host whose alias matches the key name, as in `msh k bind prod`.
 
 ## Clipboard
 
@@ -145,7 +151,7 @@ The installer leaves recognized manual setups and edited blocks untouched. For c
 | Command | Purpose |
 | --- | --- |
 | `msh host` / `msh h` | Manage hosts, test connections, and maintain the remote helper. |
-| `msh user` / `msh u` | Manage login names, default accounts, and key assignments. |
+| `msh h user` / `msh h u` | Manage the logins and default account for a host. |
 | `msh key` / `msh k` | Generate, import, install, and revoke SSH keys. |
 | `msh connect` | Open an interactive SSH session with clipboard support. |
 | `msh config` | Preview, enable, or disable OpenSSH integration. |

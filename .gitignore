@@ -5,3 +5,11 @@
 /.msh-remote/
 /PLAN.md
 /AGENTS.md
+
+# Local makepkg inputs and outputs for msh-bin
+/PKGBUILD
+/pkg/
+/msh-bin-*.pkg.tar*
+/msh-bin-*.tar.gz
+/src/msh
+/src/msh-bin-*.tar.gz

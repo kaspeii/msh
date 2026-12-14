@@ -199,6 +199,8 @@ pub(crate) fn complete(command: Command, state: &State, mut words: Vec<String>) 
     Ok(())
 }
 
+/// Returns saved names that fit the next positional argument of the canonical
+/// command path. The path uses full command names even when the user types aliases.
 fn in_values(state: &State, path: &[&str], words: &[&str]) -> Vec<String> {
     let hosts = || state.hosts.keys().cloned().collect();
     let keys = || state.keys.keys().cloned().collect();
@@ -216,28 +218,49 @@ fn in_values(state: &State, path: &[&str], words: &[&str]) -> Vec<String> {
         ([], [host]) | (["connect"], [host]) => accounts(host),
         (["host", "show" | "rm" | "edit" | "rename" | "trust" | "test"], [])
         | (["host", "remote", _], [])
-        | (["user", _], []) => hosts(),
+        | (["host", "user", _], [])
+        | (["key", "authorized"], []) => hosts(),
         (["host", "test"], [host])
         | (["host", "remote", _], [host])
-        | (["user", "keys" | "bind" | "unbind" | "default" | "rm"], [host]) => accounts(host),
-        (["user", "bind"], [_, _]) => keys(),
-        (["user", "unbind"], [host, user]) => state
-            .hosts
-            .get(*host)
-            .and_then(|host| host.bindings.get(*user))
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect(),
+        | (["host", "user", "default" | "rm"], [host])
+        | (["key", "authorized"], [host]) => accounts(host),
         (
             [
                 "key",
-                "show" | "pub" | "passphrase" | "rename" | "rm" | "install" | "revoke",
+                "show" | "pub" | "passphrase" | "rename" | "rm" | "install" | "revoke" | "bind",
             ],
             [],
         ) => keys(),
-        (["key", "install" | "revoke"], [_]) => hosts(),
-        (["key", "install" | "revoke"], [_, host]) => accounts(host),
+        (["key", "install" | "revoke" | "bind"], [_]) => hosts(),
+        (["key", "install" | "revoke" | "bind"], [_, host]) => accounts(host),
+        (["key", "unbind"], []) => state
+            .hosts
+            .values()
+            .flat_map(|host| host.bindings.values().flatten())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect(),
+        (["key", "unbind"], [key]) => {
+            let key = key.to_ascii_lowercase();
+            state
+                .hosts
+                .iter()
+                .filter(|(_, host)| host.bindings.values().any(|keys| keys.contains(&key)))
+                .map(|(name, _)| name.clone())
+                .collect()
+        }
+        (["key", "unbind"], [key, host]) => {
+            let key = key.to_ascii_lowercase();
+            state
+                .hosts
+                .get(&host.to_ascii_lowercase())
+                .into_iter()
+                .flat_map(|host| &host.bindings)
+                .filter(|(_, keys)| keys.contains(&key))
+                .map(|(user, _)| user.clone())
+                .collect()
+        }
         _ => Vec::new(),
     }
 }

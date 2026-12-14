@@ -33,6 +33,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, args: ConnectArgs) -> Result<()
     )
 }
 
+/// Builds an OpenSSH target using a saved host and its selected login.
 pub(super) fn target(
     store: &Store,
     state: &model::State,
@@ -41,12 +42,22 @@ pub(super) fn target(
     user: Option<String>,
 ) -> Result<Target> {
     let host = state.host(&name)?;
-    let user = if let Some(user) = user {
-        model::login(&user)?
-    } else if let Some((user, _)) = host.effective_user() {
-        user.to_owned()
-    } else {
-        prompt.choose_user(host)?.ok_or("cancelled")?
-    };
+    let user = select_user(host, prompt, user)?;
     Target::new(store, state, name, user, !prompt.available)
+}
+
+/// Normalizes an explicit login or selects the host default. Prompts when
+/// several logins are available and the host has no default.
+pub(super) fn select_user(
+    host: &model::Host,
+    prompt: Prompt,
+    user: Option<String>,
+) -> Result<String> {
+    if let Some(user) = user {
+        model::login(&user)
+    } else if let Some((user, _)) = host.effective_user() {
+        Ok(user.to_owned())
+    } else {
+        prompt.choose_user(host)?.ok_or_else(|| "cancelled".into())
+    }
 }

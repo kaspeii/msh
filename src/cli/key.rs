@@ -1,6 +1,8 @@
+//! Manages local SSH keys, account assignments, and remote authorization.
+
 use super::{
     KeyCommand,
-    connect::target,
+    connect::{select_user, target},
     prompt::{Prompt, name},
     table,
 };
@@ -8,8 +10,10 @@ use crate::{
     Result,
     keys::{self, PreparedKey},
     model, remote,
+    ssh::Target,
     store::Store,
 };
+use std::io::{self, Write};
 use std::path::Path;
 
 pub(super) fn require_key_terminal(prompt: Prompt, no_passphrase: bool) -> Result<()> {
@@ -26,8 +30,26 @@ pub(super) fn require_new_key(state: &model::State, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs key management commands against the active profile and contacts the
+/// remote account for operations on its authorized_keys file.
 pub(super) fn run(store: &Store, prompt: Prompt, command: KeyCommand) -> Result<()> {
     match command {
+        KeyCommand::Authorized { host, user } => {
+            let host = name(prompt, host, "host")?;
+            let state = store.read()?;
+            let target = target(store, &state, prompt, host, user)?;
+            let mut session = remote::KeySession::start(&target, false)?;
+            let contents = session.snapshot()?;
+            session.finish(None)?;
+            io::stdout().write_all(&contents)?;
+            Ok(())
+        }
+        KeyCommand::Bind { key, host, user } => {
+            mutate_binding(store, prompt, key, host, user, true)
+        }
+        KeyCommand::Unbind { key, host, user } => {
+            mutate_binding(store, prompt, key, host, user, false)
+        }
         KeyCommand::Add {
             name: key,
             no_passphrase,
@@ -181,6 +203,47 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: KeyCommand) -> Result<
     }
 }
 
+/// Resolves the account for a key operation. An omitted host defaults to the
+/// key's name when that alias exists. Login selection follows the SSH target rules.
+fn resolve_key_account(
+    state: &model::State,
+    prompt: Prompt,
+    key: &str,
+    host: Option<String>,
+    user: Option<String>,
+) -> Result<(String, String)> {
+    let host = match host {
+        None if state.hosts.contains_key(key) => key.to_owned(),
+        host => name(prompt, host, "host")?,
+    };
+    let user = select_user(state.host(&host)?, prompt, user)?;
+    Ok((host, user))
+}
+
+/// Resolves the login before taking the write lock, then adds or removes the
+/// local assignment against the current profile.
+fn mutate_binding(
+    store: &Store,
+    prompt: Prompt,
+    key: Option<String>,
+    host: Option<String>,
+    user: Option<String>,
+    bind: bool,
+) -> Result<()> {
+    let key = name(prompt, key, "key")?;
+    let (host, user) = resolve_key_account(&store.read()?, prompt, &key, host, user)?;
+    store.update(|state| {
+        if bind {
+            state.require_key(&key)?;
+            state.host_mut(&host)?.bind(&user, key)
+        } else {
+            state.host_mut(&host)?.unbind(&user, &key)
+        }
+    })
+}
+
+/// Resolves the account and edits its authorized_keys over SSH. Revocation
+/// requires confirmation, supplied through the terminal or the --yes flag.
 fn mutate_remote(
     store: &Store,
     prompt: Prompt,
@@ -192,15 +255,11 @@ fn mutate_remote(
     let key = name(prompt, key, "key")?;
     let state = store.read()?;
     let kind = state.require_key(&key)?;
-    let host = if host.is_none() && state.hosts.contains_key(&key) {
-        key.clone()
-    } else {
-        name(prompt, host, "host")?
-    };
     if revoke == Some(false) && !prompt.available {
         return Err("key revoke requires --yes outside an interactive terminal".into());
     }
-    let target = target(store, &state, prompt, host, user)?;
+    let (host, user) = resolve_key_account(&state, prompt, &key, host, user)?;
+    let target = Target::new(store, &state, host, user, !prompt.available)?;
     let public = kind.read_public(&store.key_dir(&key))?;
     let mut session = remote::KeySession::start(&target, true)?;
     let before = session.snapshot()?;

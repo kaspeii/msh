@@ -1,3 +1,5 @@
+//! Host commands for saved endpoints, connection settings, and remote helpers.
+
 use super::{
     HostAdd, HostCommand, RemoteCommand,
     connect::target,
@@ -13,8 +15,10 @@ use crate::{
     store::Store,
 };
 
+/// Dispatches host commands against the active profile, including host-scoped logins.
 pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result<()> {
     match command {
+        HostCommand::User { command } => super::user::run(store, prompt, command),
         HostCommand::Remote { command } => {
             let (action, args) = match command {
                 RemoteCommand::Install(args) => ("install", args),
@@ -80,7 +84,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
         }
         HostCommand::Ls => {
             table(
-                ["NAME", "HOSTNAME", "USER", "PORT"],
+                ["NAME", "HOSTNAME", "DEFAULT", "PORT"],
                 store.read()?.hosts.into_iter().map(|(name, host)| {
                     let user = host
                         .effective_user()
@@ -107,23 +111,11 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
                 }
                 None => println!("Default user: -"),
             }
-            for user in &host.users {
-                let keys = host
-                    .bindings
-                    .get(user)
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!(
-                    "User: {user}{}",
-                    if keys.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({keys})")
-                    }
-                );
+            if host.users.is_empty() {
+                println!("Users: -");
+            } else {
+                let users = host.users.iter().map(String::as_str).collect::<Vec<_>>();
+                println!("Users: {}", users.join(", "));
             }
             for fingerprint in ssh::known_fingerprints(store, host) {
                 println!("Stored server fingerprint: {fingerprint}");
@@ -203,6 +195,8 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: HostCommand) -> Result
     }
 }
 
+/// Saves a host and its initial login and key in one transaction, pinning the
+/// login when requested. Interactive setups can then offer profile integration.
 fn add_host(store: &Store, prompt: Prompt, args: HostAdd) -> Result<()> {
     let missing_required = args.name.is_none() || args.hostname.is_none();
     let name = name(prompt, args.name, "name")?;
@@ -230,6 +224,9 @@ fn add_host(store: &Store, prompt: Prompt, args: HostAdd) -> Result<()> {
             return Err(format!("host '{name}' already exists").into());
         }
         let mut host = model::Host::new(hostname, port, user.clone());
+        if args.default {
+            host.set_default(user.clone())?;
+        }
         let key = if generate {
             require_new_key(state, &name)?;
             let prepared = PreparedKey::generate(&store.key_root(), &name, args.no_passphrase)?;

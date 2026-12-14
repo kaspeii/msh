@@ -10,16 +10,30 @@ ln -s "$msh" "$work/bin/msh"
 export PATH="$work/bin:$PATH"
 
 msh h add production example.test root --no-key
-msh u add production deploy
+msh h u add production deploy
+msh h add staging stage.example guest --no-key
 msh k add work --no-passphrase
 msh k add spare --no-passphrase
-msh u bind production root work
+msh k bind work production root
 test "$(msh __complete -- key pub wo)" = work
 test "$(msh __complete -- connect production de)" = deploy
 test "$(msh __complete -- connect root@pro)" = root@production
-test "$(msh __complete -- u unbind production root '')" = work
+test "$(msh __complete -- h u default production de)" = deploy
+test "$(msh __complete -- h u remove production ro)" = root
+test "$(msh __complete -- h user add production other --key wo)" = work
+test "$(msh __complete -- k unbind '')" = work
+test "$(msh __complete -- k unbind work '')" = production
+test "$(msh __complete -- k unbind work production '')" = root
+test -z "$(msh __complete -- k unbind spare '')"
+test -z "$(msh __complete -- k unbind work staging '')"
+test "$(msh __complete -- k bind work production de)" = deploy
 test "$(msh __complete -- h test --key=wo)" = --key=work
-for alias in h k u; do msh __complete -- '' | grep -Fxq "$alias"; done
+for alias in h k; do msh __complete -- '' | grep -Fxq "$alias"; done
+msh __complete -- h '' | grep -Fxq u
+if msh __complete -- '' | grep -Eq '^(u|user)$'; then
+    echo 'Unexpected top-level user command' >&2
+    exit 1
+fi
 msh completion bash > "$work/bash"
 msh completion fish > "$work/fish"
 msh completion powershell > "$work/completion.ps1"

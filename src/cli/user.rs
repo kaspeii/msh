@@ -1,35 +1,40 @@
+//! Manages the SSH logins saved for a host.
+
 use super::{
-    UserCommand,
-    connect::target,
+    HostUserCommand,
     prompt::{Prompt, name, user},
     table,
 };
 use crate::{
     Result,
     model::{self, DefaultSource},
-    remote,
     store::Store,
 };
-use std::io::{self, Write};
 
-pub(super) fn run(store: &Store, prompt: Prompt, command: UserCommand) -> Result<()> {
+/// Lists or updates local logins, their initial key assignment, and the host default.
+pub(super) fn run(store: &Store, prompt: Prompt, command: HostUserCommand) -> Result<()> {
     match command {
-        UserCommand::Add { host, user: value } => {
+        HostUserCommand::Add {
+            host,
+            user: value,
+            key,
+        } => {
             let host = name(prompt, host, "host")?;
             let user = user(prompt, value)?;
-            store.update(|state| state.host_mut(&host)?.add_user(user))
+            let key = key.as_deref().map(model::entity_name).transpose()?;
+            store.update(|state| {
+                if let Some(key) = &key {
+                    state.require_key(key)?;
+                }
+                let host = state.host_mut(&host)?;
+                host.add_user(user.clone())?;
+                if let Some(key) = key {
+                    host.bind(&user, key)?;
+                }
+                Ok(())
+            })
         }
-        UserCommand::Keys { host, user } => {
-            let host = name(prompt, host, "host")?;
-            let state = store.read()?;
-            let target = target(store, &state, prompt, host, user)?;
-            let mut session = remote::KeySession::start(&target, false)?;
-            let contents = session.snapshot()?;
-            session.finish(None)?;
-            io::stdout().write_all(&contents)?;
-            Ok(())
-        }
-        UserCommand::Ls { host } => {
+        HostUserCommand::Show { host } => {
             let host = name(prompt, host, "host")?;
             let state = store.read()?;
             let host = state.host(&host)?;
@@ -59,7 +64,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: UserCommand) -> Result
             );
             Ok(())
         }
-        UserCommand::Rm {
+        HostUserCommand::Rm {
             host,
             user: value,
             yes,
@@ -72,7 +77,7 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: UserCommand) -> Result
             }
             store.update(|state| state.host_mut(&host)?.remove_user(&user))
         }
-        UserCommand::Default { host, user, clear } => {
+        HostUserCommand::Default { host, user, clear } => {
             let host = name(prompt, host, "host")?;
             let selected = match (clear, user) {
                 (true, _) => None,
@@ -84,29 +89,6 @@ pub(super) fn run(store: &Store, prompt: Prompt, command: UserCommand) -> Result
                 ),
             };
             store.update(|state| state.host_mut(&host)?.set_default(selected))
-        }
-        UserCommand::Bind {
-            host,
-            user: login,
-            key,
-        } => {
-            let host = name(prompt, host, "host")?;
-            let user = user(prompt, login)?;
-            let key = name(prompt, key, "key")?;
-            store.update(|state| {
-                state.require_key(&key)?;
-                state.host_mut(&host)?.bind(&user, key)
-            })
-        }
-        UserCommand::Unbind {
-            host,
-            user: login,
-            key,
-        } => {
-            let host = name(prompt, host, "host")?;
-            let user = user(prompt, login)?;
-            let key = name(prompt, key, "key")?;
-            store.update(|state| state.host_mut(&host)?.unbind(&user, &key))
         }
     }
 }

@@ -166,8 +166,8 @@ if [ "$#" -gt 0 ]; then
     "$msh" k install lab
     "$msh" h test lab --key lab
     installed=$("$msh" k pub lab)
-    test "$("$msh" u keys lab | grep -Fx "$installed" | wc -l)" -eq 1
-    "$msh" u bind lab operator bootstrap
+    test "$("$msh" k authorized lab | grep -Fx "$installed" | wc -l)" -eq 1
+    "$msh" k bind bootstrap lab
     sed '/IdentityFile/d' "$MSH_SSH_DIR/config" > "$run_dir/without-global-key"
     cp "$run_dir/without-global-key" "$MSH_SSH_DIR/config"
     "$msh" config enable
@@ -239,8 +239,7 @@ if [ "$#" -gt 1 ]; then
     package=$2
     export MSH_TEST_BIN="$msh"
     export MSH_TEST_PACKAGE="$package"
-    "$msh" u add lab deploy
-    "$msh" u bind lab deploy password
+    "$msh" h u add lab deploy --key password
     "$msh" config enable
     test "$(ssh -G -T -F "$MSH_SSH_DIR/config" lab | awk '$1 == "user" {print $2}')" = "$(id -un)"
     for action in connect 'k install'; do
@@ -266,7 +265,7 @@ if [ "$#" -gt 1 ]; then
             /dev/null > "$run_dir/choose-connect.log" 2>&1 ||
         { cat "$run_dir/choose-connect.log" >&2; exit 1; }
     "$msh" h remote remove lab deploy --yes
-    "$msh" u default lab operator
+    "$msh" h u default lab operator
     "$msh" config enable
     test "$(ssh -T -F "$MSH_SSH_DIR/config" lab id -un)" = operator
     test "$(ssh -T -F "$MSH_SSH_DIR/config" deploy@lab id -un)" = deploy

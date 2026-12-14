@@ -59,15 +59,24 @@ msh alice@prod
 ```bash
 msh h ls
 msh h show prod
+msh h u show prod
+msh h u add prod deploy
+msh h u default prod deploy
+```
 
+Чтобы явно назначить начальный логин при добавлении хоста, используйте `msh h add prod server.example.com alice --default`. Столбец `DEFAULT` в `msh h ls` показывает, какой логин команда `msh prod` выберет автоматически. `msh h show prod` показывает имена сохранённых логинов, а `msh h u show prod` также выводит их привязки ключей. Команда `msh h u rm prod deploy` удаляет сохранённый логин.
+
+```bash
 msh k ls
 msh k add work
 msh k pub work
-msh k install work prod
-msh u bind prod alice work
+msh k install work prod alice
+msh k bind work prod alice
 ```
 
-Хосты и ключи существуют независимо. Один ключ может использоваться для нескольких учётных записей.
+Хосты и ключи существуют независимо. Один ключ может использоваться для нескольких учётных записей. Чтобы привязать существующий ключ при добавлении логина, используйте `msh h u add prod deploy --key work`. Команда `msh k unbind work prod alice` снимает локальную привязку, а `msh k authorized prod alice` показывает авторизованные ключи на сервере.
+
+Команды `bind`, `unbind`, `install` и `revoke` при пропущенном `USER` выбирают логин по умолчанию или единственный логин хоста. Если также пропустить `HOST`, они используют хост с тем же именем, что и ключ, например в `msh k bind prod`.
 
 ### Буфер обмена
 
@@ -136,7 +145,7 @@ msh управляет конфигурацией OpenSSH, но не замен�
 | Команда | Назначение |
 |---|---|
 | `msh host` / `msh h` | Управление хостами |
-| `msh user` / `msh u` | Управление учётными записями |
+| `msh h user` / `msh h u` | Управление логинами и логином по умолчанию для хоста |
 | `msh key` / `msh k` | Управление ключами |
 | `msh connect` | Расширенная SSH-сессия |
 | `msh config` | Интеграция с OpenSSH |
